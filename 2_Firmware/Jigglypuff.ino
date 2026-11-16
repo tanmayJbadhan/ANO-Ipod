@@ -1035,6 +1035,7 @@ void setup() {
 
   // 40 MHz QSPI: the library's 8 MHz default takes ~75 ms to send a frame.
   if (!canvas->begin(40000000)) Serial.println("Canvas framebuffer allocation failed");
+  HalfRes::setFastBus(static_cast<Arduino_ESP32QSPI *>(bus)); // the 3D games' fast path to the panel
   canvas->fillScreen(BLACK);
   canvas->flush();
   prefs.begin("jiggly", false);
@@ -1143,7 +1144,13 @@ void handleGameKey(const InputEvent &ev) {
       selectArmed = false;
     }
   }
+  // A game may do long work on a key (White Heron builds a new world for
+  // ~12 s on SELECT). Input isn't polled meanwhile, so SELECT still reads as
+  // held afterwards and that time would count as a hold-to-quit; start the
+  // hold over once the game hands control back.
+  uint32_t keyAt = millis();
   gameKey(ev);
+  if (selectArmed && millis() - keyAt > 200) selectPressedAt = millis();
   if (gameWantsExit()) leaveGame();
 }
 

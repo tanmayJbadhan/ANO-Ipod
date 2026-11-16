@@ -103,9 +103,35 @@ touch water or land.
   <img src="../07_Images/screen-white-heron-white-cliffs.png" width="45%" alt="White Heron: White Cliffs">
 </p>
 
-**Four worlds**, each a procedural seed with its own land, plants, buildings,
-light and air. Pick one with Left/Right on the title screen; each is made fresh
-when you fly it (about 11-13 s on the console).
+**Story mode, *The Long Way Home*:** four chapters, one land each, from dawn to
+night. Each chapter's story shows while its land is being made. Gather the
+wishes it asks for; then the rings turn gold, and flying through one ends the
+chapter. Every lantern you gather reads out the wish written on it. After the
+fourth chapter comes the last glide home, with every wish rising into the
+night sky. Progress and each chapter's best are saved.
+
+| Chapter | Land | Light | Wishes | Twist |
+|---|---|---|---|---|
+| I | Maple Hollow | dawn | 6 | gentle wind |
+| II | River Citadel | midday | 9 | steady wind |
+| III | Snow Lake | dusk | 11 | a cold wind drains her faster |
+| IV | White Cliffs | night | 13 | only the lanterns light the sea |
+
+<p align="center">
+  <img src="../07_Images/screen-white-heron-story-card.png" width="45%" alt="White Heron: a chapter card">
+  <img src="../07_Images/screen-white-heron-story-dawn.png" width="45%" alt="White Heron: Maple Hollow at dawn">
+</p>
+<p align="center">
+  <img src="../07_Images/screen-white-heron-story-dusk.png" width="45%" alt="White Heron: Snow Lake at dusk">
+  <img src="../07_Images/screen-white-heron-story-night.png" width="45%" alt="White Heron: White Cliffs at night">
+</p>
+<p align="center">
+  <img src="../07_Images/screen-white-heron-story-ending.png" width="45%" alt="White Heron: the ending">
+</p>
+
+**Arcade mode:** **four worlds**, each a procedural seed with its own land,
+plants, buildings, light and air, flown at midday for the most wishes. Each is
+made fresh when you fly it (about 11-13 s on the console).
 
 | World | What's there |
 |---|---|
@@ -150,8 +176,19 @@ upstroke; she beats faster as she climbs.
   and shades its span down to the nearer sample, so cliffs read as surfaces.
   Both cores share the work: the second core draws the left half of the screen
   while the first draws the right.
-- **Air:** haze `F = 1 - exp(-k z / zfar)` toward the world's haze colour, and
-  mist that lies low over the water, `m = mist * exp(-(h - sea) / 16)`.
+- **Air:** aerial perspective `F = 1 - exp(-k (z / zfar)^1.7)`, clear up close
+  and thickening only far off, toward the colour of the sky at the horizon (so
+  far hills meet the sky with no pale wall); mist lies low over the water,
+  `m = mist * exp(-(h - sea) / 16)`, and only in the distance.
+- **Crisp ground:** heights keep a fraction (the map's spare top byte), so
+  near slopes are smooth instead of stepped; a sub-texel grain on near ground
+  hides the texel grid; steep faces (rising faster than the ray steps) get
+  rock strata by world height and a darker foot instead of a smeared stripe.
+- **Colour:** every baked texel is graded (saturation 1.2, contrast 1.12);
+  deep shade leans sky-blue; sand is wet and darker at the waterline; grass is
+  lush low down and drier up the slopes.
+- **Sky:** a deep zenith, the sky's blue, and a bright band at the horizon,
+  with the sun's warm glow along the horizon beneath it.
 - **Water:** ripples from a tiling noise table, sun glints, and screen-space
   reflections that mirror the shore, the mountains and the sky, wavering with
   the ripples and stronger toward the distance.
@@ -159,18 +196,39 @@ upstroke; she beats faster as she climbs.
   top and shaded underneath.
 - **In the air:** the wind rings, lanterns and boats are hidden where nearer
   land covers them, using a depth buffer the terrain fills.
+- **Life:** cloud shadows drift over land and water; foam breaks on the
+  shallows; maple leaves tumble, seeds drift, snow falls and fireflies blink at
+  dusk and night; flocks of birds (gulls by the sea) cross the sky; smoke rises
+  from the town's chimneys; sparkles burst from each lantern and ring.
+- **Light and motion:** time of day relights a world before it is made (dawn,
+  midday, dusk, night with stars and a moon); a low sun throws rays and a lens
+  flare; lanterns glow wider as the light goes; wingtip trails in hard turns,
+  streaks of air on a dive or after a ring, a jolt and a flash through a ring.
+- **Two frames:** once the land is drawn, the second core sends the last
+  finished frame to the panel while this core finishes the new one (the second
+  frame and the far map go in fast internal memory when there's room).
 
-It runs at about 14-15 fps on the console.
+- **To the panel:** `HalfRes` prepares 8 portrait rows at a time already in
+  the panel's byte order in a small DMA buffer and starts sending it, filling
+  the other buffer meanwhile (`Arduino_ESP32QSPI::pixelsQueue`, added to the
+  bundled library): 15 ms a frame instead of 26. Internal RAM is short (about
+  74 KB free, largest block 51 KB), so the frame to send is copied to PSRAM.
+
+It runs at about 17 fps on the console (it was 13-15 before the faster
+path to the panel, with plainer graphics); the serial log prints the rate and
+each stage's time every 4 s. USB bench: `7` opens it from Home, `Z` starts
+the autopilot.
 
 | File | What it does |
 |---|---|
-| `Crane.*` | *White Heron*: the four worlds and their generator, the ray-caster and its two-core split, sky, haze, mist and reflections, wind rings, lanterns, boats, the heron, flight, and the title and story cards. |
+| `Crane.*` | *White Heron*: the four worlds and their generator, the ray-caster and its two-core split, sky, haze, mist and reflections, wind rings, lanterns, boats, the life in the air, the heron, flight, story mode, and the title and story cards. |
 
 **How to play**: **Left/Right** (or the wheel) turn, and the heron banks into
 the turn. **Up** climbs, **Down** dives. Each ring she flies through gives back
 wind (the bar at top right) and a little speed; lanterns give a little wind
 too. With no wind left she can only glide down. **Select** pauses. On the title
-screen, Left/Right chooses the world. Each world remembers its best number of
+screen, Left/Right chooses a story chapter (the ones reached so far) or an
+arcade world. Each world and each chapter remembers its best number of
 wishes. The USB bench command `Z` (with the game open) starts an autopilot, and
 each further `Z` makes and flies the next world.
 

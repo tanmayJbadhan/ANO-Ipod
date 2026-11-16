@@ -14,6 +14,11 @@ static const int FW = W / 2, FH = H / 2; // the frame
 // Frame -> panel, rotated to the panel's portrait layout (upside down when
 // `flipped`, as the board sits in the case).
 void present(Arduino_GFX *panel, bool flipped, const uint16_t *frame);
+#ifndef PC_SIM
+// The faster way to the panel: pixels prepared in the panel's byte order in
+// small DMA buffers, each filled while the last one is sent.
+void setFastBus(Arduino_ESP32QSPI *bus);
+#endif
 // Gives back the send buffer (taken on the first present) - on leaving a game.
 void release();
 

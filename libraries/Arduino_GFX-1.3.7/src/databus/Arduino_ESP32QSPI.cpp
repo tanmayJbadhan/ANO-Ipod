@@ -350,6 +350,48 @@ void Arduino_ESP32QSPI::writePixels(uint16_t *data, uint32_t len)
   CS_HIGH();
 }
 
+void Arduino_ESP32QSPI::pixelsBegin()
+{
+  CS_LOW();
+  _pfirst = true;
+  _pend = false;
+}
+
+void Arduino_ESP32QSPI::pixelsQueue(const uint16_t *data, uint32_t len)
+{
+  if (_pend)
+  {
+    POLL_END(); // the last one must be out before the transaction is reused
+    _pend = false;
+  }
+  if (_pfirst)
+  {
+    _spi_tran_ext.base.flags = SPI_TRANS_MODE_QIO;
+    _spi_tran_ext.base.cmd = 0x32;
+    _spi_tran_ext.base.addr = 0x003C00;
+    _pfirst = false;
+  }
+  else
+  {
+    _spi_tran_ext.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD |
+                               SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+  }
+  _spi_tran_ext.base.tx_buffer = data;
+  _spi_tran_ext.base.length = len << 4;
+  POLL_START();
+  _pend = _pollOk;
+}
+
+void Arduino_ESP32QSPI::pixelsEnd()
+{
+  if (_pend)
+  {
+    POLL_END();
+    _pend = false;
+  }
+  CS_HIGH();
+}
+
 /**
  * @brief writeBytes
  *

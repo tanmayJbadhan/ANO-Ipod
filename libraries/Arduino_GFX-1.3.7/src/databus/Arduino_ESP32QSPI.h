@@ -19,6 +19,10 @@ public:
 
   bool begin(int32_t speed = GFX_NOT_DEFINED, int8_t dataMode = GFX_NOT_DEFINED) override;
   void beginWrite() override;
+  // Jigglypuff: see _pend below.
+  void pixelsBegin();
+  void pixelsQueue(const uint16_t *data, uint32_t len);
+  void pixelsEnd();
   void endWrite() override;
   void writeCommand(uint8_t) override;
   void writeCommand16(uint16_t) override;
@@ -41,6 +45,11 @@ protected:
 private:
   INLINE void CS_HIGH(void);
   INLINE void CS_LOW(void);
+  // Jigglypuff: pixels already in panel byte order, sent straight from the
+  // caller's DMA-capable buffer with one transfer left running, so the caller
+  // fills its next buffer while this one goes out. Begin, queue (each at most
+  // SPI_MAX_PIXELS_AT_ONCE), end. The window must be set first.
+  bool _pend = false, _pfirst = true;
   bool _pollOk = true; // whether the last POLL_START got the bus (see POLL_END)
   INLINE void POLL_START();
   INLINE void POLL_END();

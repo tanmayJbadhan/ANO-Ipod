@@ -41,6 +41,9 @@ struct Mem {
   float line[N];
   uint16_t col[N];
   uint8_t ripple[64 * 64];
+  uint8_t cshadow[64 * 64]; // cloud shadows drifting over the land
+  uint8_t strata[64 * 64];
+  uint8_t detail[64 * 64];  // fine grain on near ground, a quarter texel per cell  // rock layers on cliff faces: rows by height, columns by place
   float heronV[64][3];
 };
 static Mem *s_mem = nullptr;
@@ -50,12 +53,14 @@ static const float TANF = 0.78f;     // tan of half the field of view (~76 degre
 static const float SCALE = (FW / 2) / TANF;
 static const float NEAR = 1.5f;
 
-enum class Mode : uint8_t { Title, Story, Play, Paused, Dying, Over };
+enum class Mode : uint8_t { Title, Story, Play, Paused, Dying, Over, Clear, Ending };
 
 static bool s_active = false, s_exit = false;
 static LandscapeGFX *s_gfx = nullptr;
 static Arduino_GFX *s_panel = nullptr;
-static uint16_t *s_frame = nullptr;
+// Two frames: one is drawn (s_frame) while the second core sends the other,
+// the last one finished (s_front), to the panel.
+static uint16_t *s_frame = nullptr, *s_front = nullptr;
 static uint8_t *s_depth = nullptr; // per pixel: distance * 254 / ZFAR (255 = sky)
 static uint32_t *s_map = nullptr;
 static uint32_t *s_mip1 = nullptr, *s_mip2 = nullptr; // 256 and 128 square: the map, averaged
@@ -68,9 +73,9 @@ static int s_wishes = 0, s_rings = 0;
 static uint32_t s_best[4];
 static bool s_newBest = false;
 static const char *s_why = "";
-static char s_note[32];
+static char s_note[48];
 static float s_noteT = 0;
-static int s_world = 0, s_pick = 0; // the world made, the world chosen on the title
+static int s_world = 0; // the world made
 
 // The crane.
 static float s_x, s_y, s_alt, s_yaw, s_bank = 0, s_vz = 0, s_speed, s_wind, s_flap = 0, s_dist = 0;
@@ -215,11 +220,11 @@ static const World WORLDS[4] = {
      0.36f, 0.16f, 0.62f, 0.25f, 0, false, true, false, false, false, false,
      0x8a8a3a, 0xb09a48, 0x8a7a68, 0x6a5e52, 0xd8c8a0, 0x5a8a8a, 0x1a3a4a, 0xffffff, 9,
      {0xe8741c, 0xd8401e, 0xf2b22a, 0xb8321e, 0xf0d050, 0x7a8a30}, 0.82f, 3.0f, 2.6f, false,
-     0x8aa0c0, 0xf4e8d8, 0xe8dccc, 0xffd8a0, 0x5a4a6a, 0xf4ecdc, 0xffffff,
-     0.18f, 2.2f, 0.22f, 2.6f, 0.35f, 0.45f, 0.5f, 1.0f},
+     0x6c96cc, 0xe8e4dc, 0xe8dccc, 0xffd8a0, 0x5a4a6a, 0xf4ecdc, 0xffffff,
+     0.14f, 1.6f, 0.22f, 2.6f, 0.35f, 0.45f, 0.5f, 1.0f},
     {"River Citadel", "A river town under its fortress",
      0.40f, 0.10f, 0.45f, 0.42f, 0, true, false, true, false, true, false,
-     0x5a8a38, 0x8aa648, 0x6a6a66, 0x505456, 0xc8c0a8, 0x6a9a9a, 0x2a4a5a, 0xffffff, 9,
+     0x4a7630, 0x6e8a3a, 0x6a6a66, 0x505456, 0xc8c0a8, 0x6a9a9a, 0x2a4a5a, 0xffffff, 9,
      {0x355a26, 0x4a6e2c, 0x5e7a32, 0x8a7a2a, 0xa8742c, 0x2e4a24}, 0.45f, 2.8f, 2.4f, false,
      0x4a7ac8, 0xd0e2f4, 0xb8cadc, 0xfff6e0, 0x46506a, 0xdce6f0, 0xffffff,
      0.10f, 1.8f, 0.45f, 2.2f, 0.62f, 0.55f, 0.7f, 1.05f},
@@ -228,7 +233,7 @@ static const World WORLDS[4] = {
      0x4a5a46, 0x66705a, 0x3a3e46, 0x2a2e36, 0xa8a8a0, 0x6a8098, 0x2a3a52, 0xf2f6fc, 0.18f,
      {0x1e3428, 0x24402e, 0x2a3a2c, 0x1a2a24, 0x34443a, 0x283a30}, 0.55f, 2.2f, 3.2f, true,
      0x7a90ac, 0xc8d2de, 0xb4c2d2, 0xf0f4ff, 0x3a4a6a, 0xd6dee8, 0xe8eef4,
-     0.55f, 2.6f, 0.30f, 2.0f, 0.75f, 0.85f, 0.15f, 0.92f},
+     0.3f, 2.2f, 0.30f, 2.0f, 0.75f, 0.85f, 0.15f, 0.92f},
     {"White Cliffs", "Limestone, turquoise sea, sails",
      0.46f, 0.55f, 0.35f, 0.35f, 0.085f, false, false, false, false, false, true,
      0x6e7a40, 0x8a8a52, 0xece2c8, 0xcdbf9e, 0xf2dfb2, 0x40d4cc, 0x0a3a86, 0xffffff, 9,
@@ -236,7 +241,46 @@ static const World WORLDS[4] = {
      0x2e6ec0, 0xbcd8ee, 0xaecce6, 0xfffbe8, 0x4a5a80, 0xe4f0f8, 0xffffff,
      0.05f, 1.6f, 0.55f, 2.4f, 0.25f, 0.4f, 0.6f, 1.08f},
 };
-static const World *W = &WORLDS[0];
+// The time of day relights a world: its sky, sun, shade and air. The land's
+// light is baked when it is made, so each time of day is its own making.
+enum Tod : uint8_t { T_DAY, T_DAWN, T_DUSK, T_NIGHT };
+static const char *TOD_NAME[4] = {"midday", "dawn", "dusk", "night"};
+static World s_W = WORLDS[0];
+static void applyTodLight(World &w, int tod);
+static const World *W = &s_W;
+static uint8_t s_tod = T_DAY;
+
+static void applyTod(World &w, int tod) {
+  applyTodLight(w, tod);
+  // Aerial perspective: far land takes the colour of the sky at the horizon,
+  // so it meets the sky without a pale wall; low mist leans the same way.
+  w.haze = mixHex(w.skyHorizon, w.skyTop, 0.12f);
+  w.mist = mixHex(w.mist, w.skyHorizon, 0.45f);
+}
+
+static void applyTodLight(World &w, int tod) {
+  switch (tod) {
+    case T_DAWN:
+      w.skyTop = mixHex(w.skyTop, 0x5a6aaa, 0.6f); w.skyHorizon = mixHex(w.skyHorizon, 0xffc4a0, 0.65f);
+      w.haze = mixHex(w.haze, 0xf2c8b4, 0.55f); w.sun = 0xffcc98; w.sunEl = 0.17f;
+      w.shade = mixHex(w.shade, 0x4a4880, 0.5f); w.mist = mixHex(w.mist, 0xfae2dc, 0.5f);
+      w.mistAmt = fmaxf(w.mistAmt, 0.25f); w.fogDensity *= 0.75f; w.cloud = mixHex(w.cloud, 0xffd8c4, 0.6f); w.lightK *= 0.95f;
+      break;
+    case T_DUSK:
+      w.skyTop = mixHex(w.skyTop, 0x2e3a7a, 0.7f); w.skyHorizon = mixHex(w.skyHorizon, 0xff9458, 0.75f);
+      w.haze = mixHex(w.haze, 0xd8987c, 0.6f); w.sun = 0xff8a4a; w.sunEl = 0.12f;
+      w.shade = mixHex(w.shade, 0x3a2858, 0.6f); w.mist = mixHex(w.mist, 0xd4a4a0, 0.5f);
+      w.cloud = mixHex(w.cloud, 0xffa880, 0.65f); w.lightK *= 0.85f; w.reflect = fminf(1, w.reflect + 0.1f);
+      break;
+    case T_NIGHT:
+      w.skyTop = 0x050818; w.skyHorizon = 0x1c2650; w.haze = 0x18203e; w.sun = 0xc8d4ff; w.sunEl = 0.5f;
+      w.shade = 0x080c26; w.mist = 0x2c3456; w.cloud = 0x343e62; w.lightK *= 0.42f;
+      w.grassA = mixHex(w.grassA, 0x3a4a6a, 0.3f); w.grassB = mixHex(w.grassB, 0x3a4a6a, 0.3f);
+      w.reflect = fminf(1, w.reflect + 0.15f); w.cloudAmt *= 0.6f;
+      break;
+    default: break;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Making a world
@@ -270,14 +314,27 @@ static float groundAt(float x, float y) {
   return h < SEA ? SEA : h;
 }
 
+static void waitAsync();
+static const char *s_loadTitle = nullptr, *s_loadText = nullptr; // a story card shown while a chapter is made
+
 static void loadingFrame(float p) {
+  waitAsync();
   target(s_frame, FW, FH);
   setScale(1);
   for (int y = 0; y < FH; y++) for (int x = 0; x < FW; x++) s_frame[y * FW + x] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f);
-  txtC(FW / 2, 38, W->name, 2, rgb565(250, 236, 214));
-  txtC(FW / 2, 60, "Folding the sky...", 1, rgb565(200, 196, 230));
-  rect(44, 76, FW - 88, 4, rgb(0x2a2a50));
-  rect(44, 76, (FW - 88) * p, 4, rgb(0xff8a6a));
+  if (s_loadTitle) {
+    // A chapter: its story to read while the land is made.
+    txtC(FW / 2, 10, s_loadTitle, 1, rgb565(242, 164, 40));
+    wrapC(FW / 2, 26, s_loadText, 32, rgb565(244, 236, 220));
+    txtC(FW / 2, FH - 26, "Folding the sky...", 1, rgb565(200, 196, 230));
+    rect(44, FH - 14, FW - 88, 4, rgb(0x2a2a50));
+    rect(44, FH - 14, (FW - 88) * p, 4, rgb(0xff8a6a));
+  } else {
+    txtC(FW / 2, 38, W->name, 2, rgb565(250, 236, 214));
+    txtC(FW / 2, 60, "Folding the sky...", 1, rgb565(200, 196, 230));
+    rect(44, 76, FW - 88, 4, rgb(0x2a2a50));
+    rect(44, 76, (FW - 88) * p, 4, rgb(0xff8a6a));
+  }
   HalfRes::present(s_panel, s_gfx->flipped(), s_frame);
 }
 
@@ -299,8 +356,9 @@ static void stampTree(float cx, float cy, float r, float H, uint8_t k, bool cone
       float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d2 = dx * dx + dy * dy;
       if (d2 > r * r) continue;
       float t = cone ? H * (1 - sqrtf(d2) / r) : H * sqrtf(1 - d2 / (r * r));
-      int h = base + 1 + (int)t;
-      if (h > heightAt(x, y)) { setH(x, y, h); s_cls[(y & MASK) * N + (x & MASK)] = C_TREE + k + (d2 > r * r * 0.55f ? 8 : 0); }
+      float hv = fminf(base + 1 + t, 255.9f);
+      int h = (int)hv;
+      if (h > heightAt(x, y)) { setH(x, y, h); s_map[(y & MASK) * N + (x & MASK)] |= (uint32_t)((hv - h) * 255) << 24; s_cls[(y & MASK) * N + (x & MASK)] = C_TREE + k + (d2 > r * r * 0.55f ? 8 : 0); }
     }
 }
 
@@ -332,20 +390,42 @@ typedef void (*Job)(int a, int b);
 static TaskHandle_t s_worker = nullptr;
 static SemaphoreHandle_t s_go = nullptr, s_done = nullptr;
 static Job s_job = nullptr;
-static int s_jobN = 0;
+static int s_jobA = 0, s_jobB = 0;
+static bool s_async = false; // a job is running on the second core on its own
 static void workerTask(void *) {
   for (;;) {
     xSemaphoreTake(s_go, portMAX_DELAY);
-    s_job(0, s_jobN / 2);
+    s_job(s_jobA, s_jobB);
     xSemaphoreGive(s_done);
   }
 }
 #endif
+// Waits for a job started with runAsync to finish.
+static void waitAsync() {
+#ifndef PC_SIM
+  if (s_async) { xSemaphoreTake(s_done, portMAX_DELAY); s_async = false; }
+#endif
+}
+// Runs a job on the second core while this one carries on (or right here
+// when there is no second core).
+static void runAsync(Job j) {
+  waitAsync();
+#ifndef PC_SIM
+  if (s_worker) {
+    s_job = j; s_jobA = s_jobB = 0;
+    s_async = true;
+    xSemaphoreGive(s_go);
+    return;
+  }
+#endif
+  j(0, 0);
+}
 static void parallel(Job j, int n) {
+  waitAsync();
 #ifndef PC_SIM
   if (s_worker) {
     s_job = j;
-    s_jobN = n;
+    s_jobA = 0; s_jobB = n / 2;
     xSemaphoreGive(s_go);
     j(n / 2, n);
     xSemaphoreTake(s_done, portMAX_DELAY);
@@ -391,6 +471,15 @@ static void heightRows(int y0, int y1) {
 
 static void colourRows(int y0, int y1);
 
+// The colour grade every baked texel gets: richer colour, firmer contrast.
+static inline void grade(float &r, float &g, float &b) {
+  float l = 0.3f * r + 0.59f * g + 0.11f * b;
+  const float SAT = 1.2f, CON = 1.12f, MID = 105;
+  r = MID + (l + (r - l) * SAT - MID) * CON;
+  g = MID + (l + (g - l) * SAT - MID) * CON;
+  b = MID + (l + (b - l) * SAT - MID) * CON;
+}
+
 // Pass 4c, rows [y0, y1): colour and light. The sun comes from -x (the
 // shadow sweep's direction).
 static void colourRows(int y0, int y1) {
@@ -415,6 +504,7 @@ static void colourRows(int y0, int y1) {
         unhex(W->deep, dr, dg, db);
         r = lerpf(sr, dr, d); g = lerpf(sg, dg, d); b = lerpf(sb2, db, d);
         if (W->sails && d < 0.25f) { float q = 1 - d * 4; r += q * 30; g += q * 34; b += q * 20; } // sand under clear water
+        grade(r, g, b);
         s_map[i] |= rgb565(r, g, b);
         continue;
       }
@@ -427,7 +517,11 @@ static void colourRows(int y0, int y1) {
       float e = (h - SEA) / (50 + 110 * W->mountains);
       float var = fbmP(u, v, 32, 2, 91);
       switch (k) {
-        case C_SAND: unhex(W->sand, r, g, b); r -= speck * 16; g -= speck * 16; b -= speck * 12; break;
+        case C_SAND: {
+          unhex(W->sand, r, g, b); r -= speck * 16; g -= speck * 16; b -= speck * 12;
+          if (h <= SEA) { r *= 0.72f; g *= 0.74f; b *= 0.8f; } // wet at the waterline
+          break;
+        }
         case C_PATH: r = 196 - speck * 24; g = 172 - speck * 22; b = 142 - speck * 18; break;
         case C_WALL: r = 236 - speck * 14; g = 230 - speck * 14; b = 216 - speck * 12; break;
         case C_ROOF: { float t = lattice(x / 3, y / 3, 18); r = t < 0.6f ? 110 : 150; g = t < 0.6f ? 108 : 92; b = t < 0.6f ? 112 : 70; break; }
@@ -437,6 +531,10 @@ static void colourRows(int y0, int y1) {
           unhex(W->grassA, ar, ag, ab);
           unhex(W->grassB, br, bg, bb);
           r = lerpf(ar, br, var) + speck * 12; g = lerpf(ag, bg, var) + speck * 12; b = lerpf(ab, bb, var) + speck * 8;
+          // Lush low down by the water, drier and yellower up the slopes.
+          float dry = smooth(0.15f, 0.55f, e + (var - 0.5f) * 0.2f) * (W->snowLine < 1 ? 0.4f : 0.7f);
+          float lush = 1 - smooth(0, 0.12f, e);
+          r = lerpf(r, r * 1.18f + 14, dry) * (1 - 0.12f * lush); g = lerpf(g, g * 1.02f + 6, dry) * (1 + 0.04f * lush); b = lerpf(b, b * 0.8f, dry);
           break;
         }
         default: { // a tree crown (its rim a little darker)
@@ -463,19 +561,32 @@ static void colourRows(int y0, int y1) {
         if (snow > 0) { float sr, sg, sb2; unhex(W->snow, sr, sg, sb2); r = lerpf(r, sr, snow); g = lerpf(g, sg, snow); b = lerpf(b, sb2, snow); }
       }
       // Sunlit parts take the sun's colour; shadow leans to the shade colour.
-      float lit = (0.25f + 0.85f * diff * (1 - 0.8f * sh)) * (0.85f + ao) * W->lightK;
-      float sk = clampf(1 - lit, 0, 1) * 0.45f;
+      float lit = (0.2f + 1.0f * diff * (1 - 0.85f * sh)) * (0.82f + ao * 1.4f) * W->lightK;
+      float sk = clampf(1 - lit, 0, 1) * 0.3f;
+      // Deep shade is lit by the sky, so it leans a little blue.
+      float skyK = (1 - clampf(diff * (1 - sh) * 1.6f, 0, 1)) * 0.12f;
+      r *= 1 - skyK; b *= 1 + skyK * 0.8f;
       r = r * lit * (sunR / 255) * (1 - sk) + shR * sk;
       g = g * lit * (sunG / 255) * (1 - sk) + shG * sk;
       b = b * lit * (sunB / 255) * (1 - sk) + shB * sk;
+      grade(r, g, b);
       s_map[i] |= rgb565(r, g, b);
     }
   }
 }
 
-static void makeWorld(int which) {
-  W = &WORLDS[which];
+// Chimneys in the town, for their smoke.
+struct Chimney { int16_t x, y; uint8_t h; };
+static const int NCH = 24;
+static Chimney s_chim[NCH];
+static int s_nChim = 0;
+
+static void makeWorld(int which, int tod) {
+  s_W = WORLDS[which];
+  applyTod(s_W, tod);
+  s_tod = (uint8_t)tod;
   s_world = which;
+  s_nChim = 0;
   s_seed = esp_random() | 1;
   s_cls = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *avg = s_avg = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -528,10 +639,14 @@ static void makeWorld(int which) {
   for (int i = 0; i < N * N; i++) { lo = fminf(lo, raw[i]); hi = fmaxf(hi, raw[i]); }
   for (int i = 0; i < N * N; i++) {
     float h = raw[i];
-    int b;
-    if (h < seaRaw) b = (int)(SEA * clampf((h - lo) / (seaRaw - lo + 1e-6f), 0, 0.999f));
-    else b = SEA + (int)((50 + 110 * W->mountains) * powf(clampf((h - seaRaw) / (hi - seaRaw + 1e-6f), 0, 1), 1.15f));
-    s_map[i] = (uint32_t)b << 16;
+    float bf;
+    if (h < seaRaw) bf = SEA * clampf((h - lo) / (seaRaw - lo + 1e-6f), 0, 0.999f);
+    else bf = SEA + (50 + 110 * W->mountains) * powf(clampf((h - seaRaw) / (hi - seaRaw + 1e-6f), 0, 1), 1.15f);
+    if (bf > 255.9f) bf = 255.9f;
+    int b = (int)bf;
+    // Whole units in bits 16-23, the fraction in 24-31: the renderer reads
+    // both, so slopes are smooth instead of stepped.
+    s_map[i] = ((uint32_t)((bf - b) * 255) << 24) | ((uint32_t)b << 16);
   }
   // 2. Classes: water, sand, ground, path.
   loadingFrame(0.4f);
@@ -596,6 +711,8 @@ static void makeWorld(int which) {
         bool church = lattice(x, y, 14) > 0.9f;
         stampBlock(x, y, 4 + (int)(lattice(x, y, 15) * 3), 4 + (int)(lattice(x, y, 16) * 3), church ? 4 : 2 + (int)(lattice(x, y, 17) * 2), church);
         if (church) stampBlock(x + 1, y - 2, 2, 2, 8, false); // its tower
+        else if (s_nChim < NCH && lattice(x, y, 19) < 0.45f && s_cls[(y & MASK) * N + (x & MASK)] == C_WALL)
+          s_chim[s_nChim++] = {(int16_t)(x + 1), (int16_t)(y + 1), (uint8_t)heightAt(x + 1, y + 1)};
       }
     // The fortress: long white walls, a keep, towers.
     stampBlock(fx - 14, fy - 6, 28, 12, 6, false, true);
@@ -649,7 +766,8 @@ static void makeWorld(int which) {
     for (int y = 0; y < m; y++)
       for (int x = 0; x < m; x++) {
         uint32_t a = src[(2 * y) * n + 2 * x], b = src[(2 * y) * n + 2 * x + 1], c = src[(2 * y + 1) * n + 2 * x], d = src[(2 * y + 1) * n + 2 * x + 1];
-        uint32_t h = (((a >> 16) & 255) + ((b >> 16) & 255) + ((c >> 16) & 255) + ((d >> 16) & 255)) / 4;
+        auto h16 = [](uint32_t m) { return ((m >> 8) & 0xff00) | (m >> 24); };
+        uint32_t hh = (h16(a) + h16(b) + h16(c) + h16(d)) / 4, h = (hh >> 8) | ((hh & 255) << 8);
         uint32_t R = (((a >> 11) & 31) + ((b >> 11) & 31) + ((c >> 11) & 31) + ((d >> 11) & 31)) / 4;
         uint32_t G = (((a >> 5) & 63) + ((b >> 5) & 63) + ((c >> 5) & 63) + ((d >> 5) & 63)) / 4;
         uint32_t B = ((a & 31) + (b & 31) + (c & 31) + (d & 31)) / 4;
@@ -675,6 +793,28 @@ static void makeSkyTables() {
     }
   for (int y = 0; y < 64; y++)
     for (int x = 0; x < 64; x++) s_ripple[y * 64 + x] = (uint8_t)(255 * fbmP(x / 64.0f, y / 64.0f, 4, 2, 171));
+  // Cloud shadows: soft patches (no shadows without a sun to cast them).
+  float amt = s_tod == T_NIGHT ? 0 : clampf(0.35f + W->cloudAmt * 0.6f, 0, 0.75f);
+  for (int y = 0; y < 64; y++)
+    for (int x = 0; x < 64; x++) {
+      float d = fbmP(x / 64.0f, y / 64.0f, 4, 3, 181);
+      s_mem->cshadow[y * 64 + x] = (uint8_t)(255 * amt * smooth(0.48f, 0.68f, d));
+    }
+  for (int y = 0; y < 64; y++)
+    for (int x = 0; x < 64; x++) {
+      float v = 0.55f * fbmP(x / 64.0f, y / 64.0f, 8, 3, 311) + 0.45f * lattice(x, y, 312);
+      s_mem->detail[y * 64 + x] = (uint8_t)clampf(128 + (v - 0.5f) * 300, 0, 255);
+    }
+  // Strata: thin and thick bands, each column of the table shifted a little
+  // so the layers wander across a face.
+  for (int x = 0; x < 64; x++) {
+    int off = (int)(noiseP(x / 8.0f, 0, 8, 303) * 10);
+    for (int y = 0; y < 64; y++) {
+      int yy = (y + off) & 63;
+      float v = 0.55f * lattice(yy, 0, 301) + 0.3f * lattice(yy / 3, 1, 302) + 0.15f * lattice(x, yy, 304);
+      s_mem->strata[y * 64 + x] = (uint8_t)(255 * v);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +822,7 @@ static void makeSkyTables() {
 // ---------------------------------------------------------------------------
 
 static int s_sunCol = -100;
+static float s_sunX = -1000, s_sunY = 0; // on screen, for the flare
 
 // World direction -> screen x (or -1000 if behind).
 static float azToX(float az) {
@@ -694,25 +835,80 @@ static void drawSky() {
   float r0, g0, b0, r1, g1, b1;
   unhex(W->skyTop, r0, g0, b0);
   unhex(W->skyHorizon, r1, g1, b1);
+  // Three stops: a deep zenith, the sky's own blue, and a bright band where
+  // the light skims the horizon.
+  float zr = r0 * 0.72f, zg = g0 * 0.78f, zb = b0 * 0.9f;
+  float br = lerpf(r1, 255, 0.25f), bg = lerpf(g1, 255, 0.25f), bb = lerpf(b1, 255, 0.25f);
+  if (s_tod == T_NIGHT) { br = r1; bg = g1; bb = b1; }
   for (int y = 0; y < FH; y++) {
-    float t = clampf((y - (s_cam.horizon - 80)) / 84.0f, 0, 1);
-    t = sqrtf(t);
-    uint16_t c = rgb565(lerpf(r0, r1, t), lerpf(g0, g1, t), lerpf(b0, b1, t));
+    float t = clampf((y - (s_cam.horizon - 110)) / 112.0f, 0, 1), r, g, b;
+    if (t < 0.55f) { float q = t / 0.55f; r = lerpf(zr, r0, q); g = lerpf(zg, g0, q); b = lerpf(zb, b0, q); }
+    else if (t < 0.9f) { float q = (t - 0.55f) / 0.35f; q = q * q; r = lerpf(r0, r1, q); g = lerpf(g0, g1, q); b = lerpf(b0, b1, q); }
+    else { float q = (t - 0.9f) / 0.1f; r = lerpf(r1, br, q); g = lerpf(g1, bg, q); b = lerpf(b1, bb, q); }
+    uint16_t c = rgb565(r, g, b);
     uint16_t *row = s_frame + y * FW;
     for (int x = 0; x < FW; x++) row[x] = c;
   }
   memset(s_depth, 254, FW * FH); // the sky: farthest, and even (odd marks water)
-  // The sun, soft through the haze.
+  // The glow of the sun along the horizon, strongest beneath it.
+  if (s_tod != T_NIGHT) {
+    uint16_t sc = rgb(mixHex(W->sun, 0xffffff, 0.2f));
+    float strength = s_tod == T_DAY ? 0.5f : 1.0f;
+    float sh = tanf(s_cam.roll);
+    for (int i = 0; i < FW; i++) {
+      float d = wrapAng(s_cam.yaw + atanf((i + 0.5f - FW / 2) / SCALE) - W->sunAz);
+      float g = expf(-d * d * 2.5f) * strength;
+      if (g < 0.03f) continue;
+      int hz = (int)(s_cam.horizon + (i + 0.5f - FW / 2) * sh);
+      for (int y = hz - 60 > 0 ? hz - 60 : 0; y < hz && y < FH; y++) {
+        float w = (1 - (hz - y) / 60.0f);
+        uint16_t &p = s_frame[y * FW + i];
+        p = blend(p, sc, (uint8_t)(150 * g * w * w));
+      }
+    }
+  }
+  float shearS = tanf(s_cam.roll);
+  // Stars at night: fixed in azimuth and elevation, twinkling.
+  if (s_tod == T_NIGHT)
+    for (int k = 0; k < 90; k++) {
+      uint32_t h = (uint32_t)k * 2654435761u;
+      float az = (h & 0xffff) / 65536.0f * 2 * PI_F, el = 0.04f + ((h >> 16) & 0x3ff) / 1024.0f * 0.9f;
+      float x = azToX(az);
+      if (x < 0 || x >= FW) continue;
+      float y = s_cam.horizon - tanf(el) * SCALE + (x - FW / 2) * shearS;
+      if (y < 0 || y >= FH) continue;
+      float tw = 0.55f + 0.45f * sinf(s_t * (2 + (k & 3)) + k);
+      uint16_t &p = s_frame[(int)y * FW + (int)x];
+      p = blend(p, 0xffff, (uint8_t)(255 * tw * (k % 5 == 0 ? 1 : 0.6f)));
+    }
+  // The sun (or the moon), soft through the haze.
   float sx = azToX(W->sunAz);
   s_sunCol = -100;
+  s_sunX = -1000;
   if (sx > -50 && sx < FW + 50) {
-    float sy = s_cam.horizon - tanf(W->sunEl) * SCALE + (sx - FW / 2) * tanf(s_cam.roll);
+    float sy = s_cam.horizon - tanf(W->sunEl) * SCALE + (sx - FW / 2) * shearS;
     s_sunCol = (int)sx;
+    s_sunX = sx; s_sunY = sy;
     uint16_t sc = rgb(W->sun);
-    circle(sx, sy, 44, sc, 22);
-    circle(sx, sy, 24, sc, 36);
-    circle(sx, sy, 12, sc, 80);
-    circle(sx, sy, 6, rgb(mixHex(W->sun, 0xffffff, 0.7f)));
+    if (s_tod == T_NIGHT) {
+      circle(sx, sy, 22, sc, 18);
+      circle(sx, sy, 9, sc, 40);
+      circle(sx, sy, 5, rgb(0xf4f6ff));
+      circle(sx + 1.6f, sy - 1, 4, rgb(0xd8dcf0)); // its shadowed side
+    } else {
+      // Rays fanning from a low sun, turning slowly.
+      if (W->sunEl < 0.4f)
+        for (int k = 0; k < 7; k++) {
+          float a = k * 0.9f + s_t * 0.05f + sinf(s_t * 0.3f + k) * 0.08f, w = 0.05f + 0.03f * sinf(k * 2.1f);
+          float L = 150;
+          float tri[6] = {sx, sy, sx + cosf(a - w) * L, sy + sinf(a - w) * L, sx + cosf(a + w) * L, sy + sinf(a + w) * L};
+          poly(tri, 3, sc, 16);
+        }
+      circle(sx, sy, 44, sc, 22);
+      circle(sx, sy, 24, sc, 36);
+      circle(sx, sy, 12, sc, 80);
+      circle(sx, sy, 6, rgb(mixHex(W->sun, 0xffffff, 0.7f)));
+    }
   }
   // The cloud band: each column's azimuth picks the texture's x, the height
   // above the tilted horizon its y; lit on top, shaded beneath.
@@ -733,7 +929,7 @@ static void drawSky() {
       float k = clampf(0.62f + (a - a2) / 140.0f, 0.15f, 1);
       uint16_t col = rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k));
       uint16_t &p = s_frame[y * FW + i];
-      p = blend(p, col, (uint8_t)(a * 0.92f));
+      p = blend(p, col, (uint8_t)(a * 0.95f));
     }
   }
 }
@@ -758,6 +954,7 @@ static uint32_t s_frameNo = 0;
 struct TerrainFrame {
   float fx, fy, rx, ry, shear;
   int fR, fG, fB, mR, mG, mB, sR, sG, sB, glintLo, glintHi, ro, ro2, ripAmp;
+  int co, co2, foamPh; // cloud shadow drift (texels), foam pulse
   uint8_t mistTab[64];
 };
 static TerrainFrame s_tf;
@@ -772,7 +969,9 @@ static inline uint32_t lerpSpread(uint32_t a, uint32_t b, uint32_t w) { return (
 static void drawTerrainCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
+  const uint8_t *csh = s_mem->cshadow, *strata = s_mem->strata, *detail = s_mem->detail;
   int16_t ybuf[FW], pR[FW], pG[FW], pB[FW];
+  int32_t pH[FW]; // the last sample's height in each column, to tell a cliff from a slope
   float hcol[FW];
   for (int i = i0; i < i1; i++) { ybuf[i] = FH; pR[i] = -1; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
   const float OFF = 65536.0f;
@@ -789,8 +988,11 @@ static void drawTerrainCols(int i0, int i1) {
     int32_t px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl)), py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
     const int32_t dpx = (int32_t)(stx * (256 >> lvl)), dpy = (int32_t)(sty * (256 >> lvl));
     const float zf = z / ZFAR;
-    const int fa = (int)(255 * (1 - expf(-W->fogDensity * zf)));
-    const int mz = (int)(256 * powf(zf, 0.6f));
+    const int fa = (int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
+    const int mz = (int)(256 * powf(zf, 1.25f));
+    const int dhRow = (int)(z * 256 / SCALE); // world height per screen row, 1/256 units
+    const int cliffDh = (int)(dz * 1.4f * 256); // rises faster than this per step: a face
+    const int detAmt = z < 80 ? (int)(70 * (1 - z / 80)) : 0;
     const int wa = 40 + (int)(150 * zf);
     const uint8_t db = (uint8_t)(zf * 250) & 0xFE; // even; odd marks water
     const float camOff = c.h * invz, hk = invz / 256;
@@ -802,9 +1004,11 @@ static void drawTerrainCols(int i0, int i1) {
       int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
       const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
       uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
-      int h00 = (m00 >> 16) & 255, h10 = (m10 >> 16) & 255, h01 = (m01 >> 16) & 255, h11 = (m11 >> 16) & 255;
-      int ha = (h00 << 8) + (h10 - h00) * u, hb = (h01 << 8) + (h11 - h01) * u;
-      int hf = ha + (((hb - ha) * v) >> 8); // height, 1/256 units
+      // Heights in 1/256 units: whole part and fraction (see making a world).
+      int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
+      int h01 = ((m01 >> 8) & 0xff00) | (m01 >> 24), h11 = ((m11 >> 8) & 0xff00) | (m11 >> 24);
+      int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
+      int hf = ha + (((hb - ha) * v) >> 8);
       uint32_t u5 = u >> 3, v5 = v >> 3;
       uint32_t cs = lerpSpread(lerpSpread(spread(m00), spread(m10), u5), lerpSpread(spread(m01), spread(m11), u5), v5);
       int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
@@ -813,11 +1017,25 @@ static void drawTerrainCols(int i0, int i1) {
       if (top >= yb) continue;
       if (top < 0) top = 0;
       int wx = jx << lvl, wy = jy << lvl; // level-0 texel, for ripples and glints
+      // Cloud shadows drift over land and water alike.
+      int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
+      if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
+      if (detAmt && !water) {
+        int k = 256 + (((int)detail[((py >> 6) & 63) * 64 + ((px >> 6) & 63)] - 128) * detAmt >> 7);
+        R = R * k >> 8; G = G * k >> 8; B = B * k >> 8;
+      }
       if (water) {
         R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
-        int rp = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
-        rp = rp * T.ripAmp >> 4;
+        int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
+        int rp = rp0 * T.ripAmp >> 4;
         R += rp >> 5; G += rp >> 4; B += rp >> 5;
+        // Foam on the shallows, breaking in slow waves toward the shore.
+        int dd = (SEA << 8) - hf;
+        if (lvl == 0 && dd < 900) {
+          int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
+          int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
+          if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
+        }
         if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
       }
       int hm = (hf >> 8) - SEA;
@@ -839,16 +1057,30 @@ static void drawTerrainCols(int i0, int i1) {
         // surfaces, not stretched stripes.
         int r8 = R << 8, g8 = G << 8, b8 = B << 8;
         int dr = ((pR[i] << 8) - r8) / n, dg = ((pG[i] << 8) - g8) / n, dbb = ((pB[i] << 8) - b8) / n;
-        for (int y = 0; y < n; y++, p += FW, d += FW, r8 += dr, g8 += dg, b8 += dbb) {
-          *p = (uint16_t)(((r8 >> 8) << 11) | ((g8 >> 8) << 5) | (b8 >> 8));
-          *d = dw;
+        if (n >= 3 && lvl < 2 && hf - pH[i] > cliffDh) {
+          // A steep face: rock strata by world height, and darker toward its
+          // foot, where less sky reaches it.
+          const uint8_t *st = strata + (((wx + wy * 3) >> 2) & 63);
+          int hr = hf, foot = n >= 6 ? (70 << 8) / n : 0, fk = 0;
+          int amt = 80 - (fa >> 2);
+          for (int y = 0; y < n; y++, p += FW, d += FW, r8 += dr, g8 += dg, b8 += dbb, hr -= dhRow, fk += foot) {
+            int k = 256 + (((int)st[((hr >> 7) & 63) << 6] - 128) * amt >> 7) - (fk >> 8);
+            int rr = ((r8 >> 8) * k) >> 8, gg = ((g8 >> 8) * k) >> 8, bb = ((b8 >> 8) * k) >> 8;
+            *p = (uint16_t)(((rr > 31 ? 31 : rr) << 11) | ((gg > 63 ? 63 : gg) << 5) | (bb > 31 ? 31 : bb));
+            *d = dw;
+          }
+        } else {
+          for (int y = 0; y < n; y++, p += FW, d += FW, r8 += dr, g8 += dg, b8 += dbb) {
+            *p = (uint16_t)(((r8 >> 8) << 11) | ((g8 >> 8) << 5) | (b8 >> 8));
+            *d = dw;
+          }
         }
       }
-      pR[i] = R; pG[i] = G; pB[i] = B;
+      pR[i] = R; pG[i] = G; pB[i] = B; pH[i] = hf;
       ybuf[i] = top;
     }
     z += dz;
-    dz *= 1.018f;
+    dz *= z < 80 ? 1.018f : 1.022f; // far off, texels are under a pixel: bigger steps
   }
 }
 
@@ -868,6 +1100,8 @@ static void drawTerrain() {
   T.glintLo = s_sunCol - 18; T.glintHi = s_sunCol + 18;
   T.ro = (int)(s_t * 6); T.ro2 = (int)(s_t * 4.3f);
   T.ripAmp = (int)(W->ripple * 16);
+  T.co = (int)(s_t * 5); T.co2 = (int)(s_t * 2.2f);
+  T.foamPh = (int)(s_t * 14);
   parallel(drawTerrainCols, FW);
 }
 
@@ -879,8 +1113,14 @@ static inline bool isWater(int y, int i) { return s_depth[y * FW + i] & 1; }
 // toward the distance (Fresnel), darkened a touch.
 static void drawReflections() {
   static int8_t wob[FH];
-  for (int y = 0; y < FH; y++) wob[y] = (int8_t)(sinf(y * 1.3f + s_t * 3.1f) * W->ripple * 2.2f);
+  static uint8_t rowA[FH]; // how strongly each row reflects (all the float work, once per row)
   const int base = (int)(W->reflect * 255);
+  for (int y = 0; y < FH; y++) {
+    wob[y] = (int8_t)(sinf(y * 1.3f + s_t * 3.1f) * W->ripple * 2.2f);
+    float depthK = clampf(1 - (y - s_cam.horizon) / (FH - s_cam.horizon + 1) * 0.55f, 0.35f, 1);
+    int a = (int)(base * depthK);
+    rowA[y] = (uint8_t)(a > 255 ? 255 : a);
+  }
   for (int i = 0; i < FW; i++) {
     int top = -1;
     for (int y = 0; y < FH; y++) {
@@ -892,10 +1132,8 @@ static void drawReflections() {
       sx = sx < 0 ? 0 : sx >= FW ? FW - 1 : sx;
       uint16_t s = s_frame[src * FW + sx];
       uint16_t dark = (uint16_t)((((s >> 11) * 7 >> 3) << 11) | ((((s >> 5) & 63) * 7 >> 3) << 5) | ((s & 31) * 7 >> 3));
-      float depthK = clampf(1 - (y - s_cam.horizon) / (FH - s_cam.horizon + 1) * 0.55f, 0.35f, 1);
-      int a = (int)(base * depthK);
       uint16_t &p = s_frame[y * FW + i];
-      p = blend(p, dark, (uint8_t)(a > 255 ? 255 : a));
+      p = blend(p, dark, rowA[y]);
     }
   }
 }
@@ -925,19 +1163,21 @@ static float hazeOf(float zc) { return 1 - expf(-W->fogDensity * zc / ZFAR); }
 
 static uint16_t litColor(uint32_t base, float nx, float ny, float nz, float zc) {
   const float LX = -cosf(W->sunEl), LY = -0.25f, LZ = sinf(W->sunEl) + 0.25f;
-  float lit = 0.45f + 0.65f * fmaxf(0, (nx * LX + ny * LY + nz * LZ) / sqrtf(LX * LX + LY * LY + LZ * LZ));
+  float lit = (0.72f + 0.42f * fmaxf(0, (nx * LX + ny * LY + nz * LZ) / sqrtf(LX * LX + LY * LY + LZ * LZ))) * fmaxf(0.55f, W->lightK);
   float r, g, b, fr, fg, fb, sr, sg, sb;
   unhex(base, r, g, b);
   unhex(W->haze, fr, fg, fb);
   unhex(W->sun, sr, sg, sb);
   float f = hazeOf(zc);
+  sr = lerpf(255, sr, 0.45f); sg = lerpf(255, sg, 0.45f); sb = lerpf(255, sb, 0.45f);
   r *= lit * sr / 255; g *= lit * sg / 255; b *= lit * sb / 255;
   return rgb565(lerpf(r, fr, f), lerpf(g, fg, f), lerpf(b, fb, f));
 }
 
 // --- wind rings --------------------------------------------------------------------------
 
-struct Ring { bool on, passed; float x, y, z, dir, passT; };
+struct Ring { bool on, passed, gate; float x, y, z, dir, passT; };
+static bool s_gateUp = false; // story: enough wishes, the rings turn gold
 static const int NRG = 6;
 static Ring s_ring[NRG];
 static float s_lastRX, s_lastRY, s_lastRDir, s_lastRZ;
@@ -954,7 +1194,8 @@ static void drawRing(const Ring &g) {
   float ux = -sinf(g.dir), uy = cosf(g.dir);
   float px = 0, py = 0, pz = 0;
   bool pok = false;
-  uint32_t core = g.passed ? 0xc8ffd8 : 0xfff2c8, glow = g.passed ? 0x80ffb0 : 0xffc870;
+  uint32_t core = g.passed ? 0xc8ffd8 : g.gate ? 0xfff8b0 : 0xfff2c8, glow = g.passed ? 0x80ffb0 : g.gate ? 0xffb020 : 0xffc870;
+  float glowK = g.gate ? 1.8f + 0.5f * sinf(s_t * 6) : 1; // a gate shimmers
   for (int k = 0; k <= 32; k++) {
     float a = k * 2 * PI_F / 32 + s_t * 0.3f;
     float wx = g.x + ux * cosf(a) * RING_R * grow, wy = g.y + uy * cosf(a) * RING_R * grow, wz = g.z + sinf(a) * RING_R * grow;
@@ -963,7 +1204,7 @@ static void drawRing(const Ring &g) {
     if (ok && pok && visibleAt((sx + px) / 2, (sy + py) / 2, (zc + pz) / 2)) {
       float w = clampf(1.3f * SCALE / zc, 0.7f, 3.5f);
       float f = 1 - hazeOf(zc) * 0.85f;
-      line(px, py, sx, sy, w * 2.4f, rgb(glow), (uint8_t)(70 * f * fade));
+      line(px, py, sx, sy, w * 2.4f * (g.gate ? 1.6f : 1), rgb(glow), (uint8_t)fminf(255, 70 * f * fade * glowK));
       line(px, py, sx, sy, w * 0.8f, rgb(core), (uint8_t)(230 * f * fade));
     }
     px = sx; py = sy; pz = zc; pok = ok;
@@ -983,7 +1224,7 @@ static void spawnRing(int k) {
   }
   float dist = frange(120, 165);
   Ring &g = s_ring[k];
-  g.on = true; g.passed = false; g.passT = 0;
+  g.on = true; g.passed = false; g.passT = 0; g.gate = s_gateUp;
   g.dir = bestDir;
   g.x = s_lastRX + cosf(bestDir) * dist;
   g.y = s_lastRY + sinf(bestDir) * dist;
@@ -996,7 +1237,7 @@ static void spawnRing(int k) {
 
 // --- lanterns and boats ------------------------------------------------------------------
 
-struct Lantern { bool on; float x, y, z, ph; };
+struct Lantern { bool on; float x, y, z, ph, rise; }; // rise: drifting up (the ending)
 static const int NL = 16;
 static Lantern s_lan[NL];
 struct Boat { bool on; float x, y, dir, ph; };
@@ -1010,7 +1251,7 @@ static void spawnLanterns(float x0, float y0, float x1, float y1, float a0, floa
     float x = lerpf(x0, x1, t) + frange(-8, 8), y = lerpf(y0, y1, t) + frange(-8, 8);
     float z = fmaxf(lerpf(a0, a1, t) + frange(-3, 8), groundAt(x, y) + 9);
     for (Lantern &l : s_lan)
-      if (!l.on) { l = {true, x, y, z, frand() * 6}; break; }
+      if (!l.on) { l = {true, x, y, z, frand() * 6, 0}; break; }
   }
 }
 
@@ -1021,8 +1262,13 @@ static void drawLantern(const Lantern &l) {
   if (sx < -10 || sx > FW + 10 || sy < -10 || sy > FH + 10 || !visibleAt(sx, sy, zc)) return;
   float r = fminf(2.4f * SCALE / zc, 6.5f);
   float fog = 1 - 0.8f * hazeOf(zc), flick = 0.9f + 0.1f * sinf(s_t * 13 + l.ph * 3);
-  circle(sx, sy, r * 3.6f, rgb(0xffa040), (uint8_t)(32 * fog * flick));
-  circle(sx, sy, r * 2.0f, rgb(0xffc060), (uint8_t)(60 * fog * flick));
+  float gk = s_tod == T_NIGHT ? 2.4f : s_tod == T_DUSK ? 1.6f : 1; // they shine out as the light goes
+  if (s_tod == T_NIGHT) fog = 1 - 0.4f * hazeOf(zc);
+  // A soft glow in three falling steps; it reaches further as the light goes.
+  float reach = gk > 1 ? 1.25f : 1;
+  circle(sx, sy, fminf(r * 4.4f * reach, 30), rgb(0xff9030), (uint8_t)fminf(255, 12 * fog * flick * gk));
+  circle(sx, sy, fminf(r * 3.0f * reach, 20), rgb(0xffa040), (uint8_t)fminf(255, 22 * fog * flick * gk));
+  circle(sx, sy, r * 1.9f, rgb(0xffc060), (uint8_t)fminf(255, 50 * fog * flick * gk));
   if (r < 1.6f) { circle(sx, sy, 1.2f, rgb(0xffd080), (uint8_t)(255 * fog)); return; }
   ellipse(sx, sy, r * 0.82f, r, rgb(0xf07a28), (uint8_t)(255 * fog));
   ellipse(sx, sy + r * 0.1f, r * 0.5f, r * 0.72f, rgb(0xffc860), (uint8_t)(230 * fog * flick));
@@ -1066,6 +1312,250 @@ static void drawBoat(const Boat &b) {
     rect(sx - hl * 0.45f, sy - 3.0f * k, hl * 0.9f, 0.5f * k, rgb(0x3a8ad8), a);
     rect(sx - 0.2f * k, sy - 2.6f * k, 0.5f * k, 1.4f * k, rgb(0x5a2a18), a);
   }
+}
+
+// --- life in the air -------------------------------------------------------------------
+//
+// Motes drift in a box that travels with the camera: maple leaves tumbling,
+// seeds on the breeze, snow, fireflies when the light goes. Sparkles burst
+// from a gathered lantern or a ring. All are world points, projected and
+// hidden behind nearer land like everything else.
+
+enum MoteKind : uint8_t { M_NONE, M_LEAF, M_SEED, M_SNOW, M_FLY, M_SPARK };
+struct Mote { float x, y, z, vx, vy, vz, ph, life; uint32_t col; uint8_t kind; };
+static const int NM = 64, NSPARK = 40;
+static Mote s_mote[NM + NSPARK]; // ambient first, then sparkles
+
+static uint8_t ambientKind(int k) {
+  bool dark = s_tod == T_NIGHT || (s_tod == T_DUSK && k % 3 == 0);
+  if (dark) return M_FLY;
+  switch (s_world) {
+    case 0: return M_LEAF;
+    case 2: return M_SNOW;
+    case 1: return k % 2 ? M_SEED : M_NONE;
+    default: return k % 4 == 0 ? M_SEED : M_NONE;
+  }
+}
+
+static void placeMote(Mote &m, int k, bool anywhere) {
+  float fx = cosf(s_cam.yaw), fy = sinf(s_cam.yaw);
+  float ahead = anywhere ? frange(6, 110) : frange(70, 110), side = frange(-60, 60);
+  m.x = s_cam.x + fx * ahead - fy * side;
+  m.y = s_cam.y + fy * ahead + fx * side;
+  m.z = s_cam.h + frange(-30, 26);
+  m.kind = ambientKind(k);
+  m.ph = frand() * 6.3f;
+  m.life = 0;
+  if (m.kind == M_LEAF) { m.col = W->tree[rnd() % 6]; m.vz = -frange(1.5f, 3); }
+  else if (m.kind == M_SNOW) { m.col = 0xffffff; m.vz = -frange(3, 6); }
+  else if (m.kind == M_SEED) { m.col = 0xfff8e8; m.vz = frange(-0.4f, 0.6f); }
+  else { m.col = 0xd8ff70; m.vz = frange(-0.5f, 0.5f); }
+  m.vx = frange(-1, 1); m.vy = frange(-1, 1);
+  if (m.kind != M_FLY && m.kind != M_NONE) { m.vx += 3; m.vy += 1.5f; } // the breeze
+}
+
+static void sparkBurst(float x, float y, float z, uint32_t col, int n) {
+  for (int k = 0; k < n; k++) {
+    Mote *best = nullptr;
+    for (int i = NM; i < NM + NSPARK; i++)
+      if (s_mote[i].kind == M_NONE || !best || s_mote[i].life > best->life) { best = &s_mote[i]; if (s_mote[i].kind == M_NONE) break; }
+    float a = frand() * 6.3f, e = frange(-1.2f, 1.2f), v = frange(6, 16);
+    *best = {x, y, z, cosf(a) * cosf(e) * v, sinf(a) * cosf(e) * v, sinf(e) * v + 4, frand() * 6, 0, col, M_SPARK};
+  }
+}
+
+static void resetLife() {
+  memset(s_mote, 0, sizeof(s_mote));
+  for (int k = 0; k < NM; k++) placeMote(s_mote[k], k, true);
+}
+
+static void updateMotes(float dt) {
+  float fx = cosf(s_cam.yaw), fy = sinf(s_cam.yaw);
+  for (int k = 0; k < NM + NSPARK; k++) {
+    Mote &m = s_mote[k];
+    if (m.kind == M_NONE && k >= NM) continue;
+    m.life += dt;
+    if (m.kind == M_SPARK) {
+      m.vz -= 9 * dt;
+      m.vx *= 1 - dt * 1.5f; m.vy *= 1 - dt * 1.5f;
+      if (m.life > 1.1f) m.kind = M_NONE;
+    } else if (m.kind == M_LEAF) {
+      m.vx += sinf(s_t * 2.3f + m.ph) * 6 * dt; m.vy += cosf(s_t * 1.9f + m.ph) * 6 * dt; // tumbling
+    } else if (m.kind == M_FLY) {
+      m.vx += sinf(s_t * 1.1f + m.ph * 3) * 3 * dt; m.vy += cosf(s_t * 1.3f + m.ph) * 3 * dt;
+      m.vz += sinf(s_t * 0.9f + m.ph) * 2 * dt;
+    }
+    m.x += m.vx * dt; m.y += m.vy * dt; m.z += m.vz * dt;
+    if (k < NM) {
+      float dx = m.x - s_cam.x, dy = m.y - s_cam.y;
+      float ahead = dx * fx + dy * fy, side = -dx * fy + dy * fx;
+      if (ahead < 4 || ahead > 130 || fabsf(side) > 75 || fabsf(m.z - s_cam.h) > 45 || m.z < groundAt(m.x, m.y))
+        placeMote(m, k, false);
+    }
+  }
+}
+
+static void drawMotes() {
+  for (int k = 0; k < NM + NSPARK; k++) {
+    const Mote &m = s_mote[k];
+    if (m.kind == M_NONE) continue;
+    float sx, sy, zc;
+    if (!project(m.x, m.y, m.z, sx, sy, zc) || zc < 2.5f) continue;
+    if (sx < -4 || sx > FW + 4 || sy < -4 || sy > FH + 4 || !visibleAt(sx, sy, zc)) continue;
+    float k1 = SCALE / zc, f = 1 - 0.85f * hazeOf(zc);
+    uint16_t c = rgb(m.col);
+    switch (m.kind) {
+      case M_LEAF: { // a leaf turning over: its width swings with its spin
+        float spin = sinf(s_t * 5 + m.ph * 2);
+        float r = clampf(0.35f * k1, 0.6f, 3.5f);
+        ellipseRot(sx, sy, r * (0.25f + 0.75f * fabsf(spin)), r * 0.55f, m.ph + s_t * 2, spin > 0 ? c : rgb(mixHex(m.col, 0x402010, 0.35f)), (uint8_t)(235 * f));
+        break;
+      }
+      case M_SNOW: circle(sx, sy, clampf(0.16f * k1, 0.5f, 2.2f), c, (uint8_t)(220 * f)); break;
+      case M_SEED: circle(sx, sy, clampf(0.12f * k1, 0.4f, 1.6f), c, (uint8_t)(170 * f)); break;
+      case M_FLY: {
+        float b = 0.5f + 0.5f * sinf(s_t * 3 + m.ph * 5);
+        b *= b;
+        float r = clampf(0.12f * k1, 0.5f, 1.4f);
+        circle(sx, sy, r * 5, c, (uint8_t)(50 * b * f));
+        circle(sx, sy, r, rgb(0xf8ffc8), (uint8_t)(255 * b * f));
+        break;
+      }
+      case M_SPARK: {
+        float a = 1 - m.life / 1.1f;
+        float r = clampf(0.2f * k1, 0.6f, 2.4f);
+        circle(sx, sy, r * 3, c, (uint8_t)(70 * a * f));
+        circle(sx, sy, r, rgb(0xfffff0), (uint8_t)(255 * a * f));
+        break;
+      }
+      default: break;
+    }
+  }
+}
+
+// Flocks: a loose V of birds crossing the land, each beating its wings.
+struct Flock { bool on; float x, y, z, dir, ph; };
+static const int NFL = 2;
+static Flock s_flock[NFL];
+
+static void placeFlock(Flock &f) {
+  float a = s_yaw + frange(-0.9f, 0.9f), d = frange(150, 260);
+  f.x = s_x + cosf(a) * d; f.y = s_y + sinf(a) * d;
+  f.dir = s_yaw + PI_F * 0.5f * (frand() < 0.5f ? 1 : -1) + frange(-0.5f, 0.5f);
+  f.z = fmaxf(groundAt(f.x, f.y) + 30, s_alt + frange(-10, 35));
+  f.ph = frand() * 6;
+  f.on = true;
+}
+
+static void updateFlocks(float dt) {
+  for (Flock &f : s_flock) {
+    if (!f.on) { if (frand() < dt * 0.15f) placeFlock(f); continue; }
+    f.x += cosf(f.dir) * 14 * dt; f.y += sinf(f.dir) * 14 * dt;
+    f.dir += sinf(s_t * 0.2f + f.ph) * 0.1f * dt;
+    float g = groundAt(f.x, f.y);
+    if (f.z < g + 20) f.z += 8 * dt;
+    float dx = f.x - s_x, dy = f.y - s_y;
+    if (dx * dx + dy * dy > 340 * 340) f.on = false;
+  }
+}
+
+static void drawFlocks() {
+  bool gulls = s_world == 3 || s_world == 2;
+  uint32_t col = s_tod == T_NIGHT ? 0x0a0c18 : gulls ? 0xf4f4f0 : 0x2a2420;
+  for (const Flock &f : s_flock) {
+    if (!f.on) continue;
+    float cx = cosf(f.dir), cy = sinf(f.dir);
+    for (int b = 0; b < 7; b++) {
+      int row = (b + 1) / 2, side = b == 0 ? 0 : (b & 1 ? 1 : -1);
+      float back = row * 4.0f, off = side * row * 3.4f;
+      float bx = f.x - cx * back - cy * off, by = f.y - cy * back + cx * off, bz = f.z + sinf(f.ph + b) * 0.8f;
+      float sx, sy, zc;
+      if (!project(bx, by, bz, sx, sy, zc) || zc < 4 || zc > ZFAR * 0.7f) continue;
+      if (sx < -10 || sx > FW + 10 || sy < -10 || sy > FH + 10 || !visibleAt(sx, sy, zc)) continue;
+      float s = clampf(1.6f * SCALE / zc, 1.2f, 7);
+      float lift = sinf(s_t * 7 + b * 0.9f + f.ph) * s * 0.55f;
+      uint8_t a = (uint8_t)(255 * (1 - 0.85f * hazeOf(zc)));
+      float w = s > 3 ? 1.0f : 0.7f;
+      line(sx - s, sy - lift, sx, sy, w, rgb(col), a);
+      line(sx, sy, sx + s, sy - lift, w, rgb(col), a);
+    }
+  }
+}
+
+// Smoke from the town's chimneys: puffs rising, widening and thinning.
+static void drawSmoke() {
+  if (!s_nChim || s_tod == T_NIGHT) return;
+  uint16_t c = rgb(mixHex(W->haze, 0xffffff, 0.4f));
+  for (int k = 0; k < s_nChim; k++) {
+    const Chimney &ch = s_chim[k];
+    float dx = ch.x - s_cam.x, dy = ch.y - s_cam.y;
+    if (dx * dx + dy * dy > 260 * 260) continue;
+    for (int p = 0; p < 5; p++) {
+      float t = fmodf(s_t * 0.22f + p / 5.0f + k * 0.37f, 1.0f);
+      float sx, sy, zc;
+      if (!project(ch.x + 0.5f + t * 7, ch.y + 0.5f + t * 3, ch.h + 1 + t * 16, sx, sy, zc) || zc < 4) continue;
+      if (sx < -20 || sx > FW + 20 || sy < -20 || sy > FH + 20 || !visibleAt(sx, sy, zc)) continue;
+      float r = (0.7f + t * 2.6f) * SCALE / zc;
+      circle(sx, sy, fminf(r, 22), c, (uint8_t)(110 * (1 - t) * (1 - 0.8f * hazeOf(zc))));
+    }
+  }
+}
+
+// Wingtip trails: thin streams of air off her wingtips in a hard turn or a dive.
+static const int NTR = 10;
+static float s_trail[2][NTR][3];
+static int s_trailN = 0;
+static float s_tip[2][3]; // this frame's wingtips (from drawHeron)
+
+static void pushTrail() {
+  for (int w = 0; w < 2; w++) {
+    memmove(&s_trail[w][1], &s_trail[w][0], sizeof(float) * 3 * (NTR - 1));
+    memcpy(s_trail[w][0], s_tip[w], sizeof(float) * 3);
+  }
+  if (s_trailN < NTR) s_trailN++;
+}
+
+static void drawTrails(float strength) {
+  if (strength < 0.05f || s_trailN < 2) return;
+  for (int w = 0; w < 2; w++) {
+    float px = 0, py = 0, pz;
+    bool pok = false;
+    for (int k = 0; k < s_trailN; k++) {
+      float sx, sy;
+      bool ok = project(s_trail[w][k][0], s_trail[w][k][1], s_trail[w][k][2], sx, sy, pz);
+      if (ok && pok) line(px, py, sx, sy, 0.8f, 0xffff, (uint8_t)(150 * strength * (1 - k / (float)NTR)));
+      px = sx; py = sy; pok = ok;
+    }
+  }
+}
+
+// Streaks of air rushing past on a dive or a boost, flying out from the centre.
+static const int NSTK = 18;
+static float s_stk[NSTK][3]; // angle, distance (0..1), speed
+
+static void drawStreaks(float strength, float dt) {
+  if (strength < 0.04f) return;
+  for (int k = 0; k < NSTK; k++) {
+    float &a = s_stk[k][0], &d = s_stk[k][1], &v = s_stk[k][2];
+    if (v == 0 || d > 1.2f) { a = frand() * 6.3f; d = frange(0.25f, 0.5f); v = frange(1.2f, 2.4f); }
+    d += v * dt * (0.6f + strength);
+    float R = 150, r0 = d * R, r1 = r0 + 10 + 18 * strength;
+    float cx = FW / 2, cy = FH * 0.55f;
+    line(cx + cosf(a) * r0, cy + sinf(a) * r0 * 0.7f, cx + cosf(a) * r1, cy + sinf(a) * r1 * 0.7f, 0.6f, 0xffff,
+         (uint8_t)(120 * strength * clampf(d * 2 - 0.4f, 0, 1)));
+  }
+}
+
+// A lens flare when the sun shines straight in.
+static void drawFlare() {
+  if (s_tod == T_NIGHT || s_sunX < 0 || s_sunX >= FW || s_sunY < 0 || s_sunY >= FH) return;
+  if (s_depth[(int)s_sunY * FW + (int)s_sunX] < 254) return; // behind the land
+  float dx = FW / 2 - s_sunX, dy = FH / 2 - s_sunY;
+  float near = 1 - clampf(sqrtf(dx * dx + dy * dy) / 160, 0, 1);
+  if (near <= 0) return;
+  static const float at[4] = {0.5f, 0.9f, 1.3f, 1.7f}, rr[4] = {5, 10, 4, 14};
+  static const uint32_t cols[4] = {0xfff0c0, 0xa0d8ff, 0xffc8a0, 0xc8b0ff};
+  for (int k = 0; k < 4; k++) circle(s_sunX + dx * at[k] * 2, s_sunY + dy * at[k] * 2, rr[k], rgb(cols[k]), (uint8_t)(40 * near));
 }
 
 // --- the heron -------------------------------------------------------------------------
@@ -1129,6 +1619,7 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
     wz[i] = cz + z2;
     if (!project(wx[i], wy[i], wz[i], sx[i], sy[i], sz[i])) return;
   }
+  for (int w = 0; w < 2; w++) { int t = Pt[w][0]; s_tip[w][0] = wx[t]; s_tip[w][1] = wy[t]; s_tip[w][2] = wz[t]; }
   // The legs first: they trail behind and below everything else.
   uint16_t leg = rgb(0x4a3426);
   for (int k = 0; k < 2; k++) {
@@ -1182,6 +1673,54 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
 
 static void setMode(Mode m) { s_mode = m; s_modeT = 0; }
 
+// --- the story ---------------------------------------------------------------------------
+//
+// The Long Way Home: four chapters, one land each, from dawn to night. Each
+// asks for so many wishes; then the rings turn gold, and flying through one
+// ends the chapter. Then the last glide home.
+
+struct Chapter { const char *title, *text, *goal; uint8_t world, tod; int need; float drain, speed; };
+static const Chapter CHAPTERS[4] = {
+    {"I. MAPLE HOLLOW",
+     "Dawn. The first lanterns drift up from the villages under the maples. The heron shakes the night from her wings. The long way home begins.",
+     "Gather 6 wishes", 0, T_DAWN, 6, 0.035f, 30},
+    {"II. RIVER CITADEL",
+     "Midday. The river town sends its wishes up from the old fortress walls. The wind is steady, and the rings run down the valley.",
+     "Gather 9 wishes", 1, T_DAY, 9, 0.05f, 32},
+    {"III. SNOW LAKE",
+     "Dusk over the still lake. A cold wind falls from the peaks and tires her quickly. Every ring counts now.",
+     "Gather 11 wishes in the cold", 2, T_DUSK, 11, 0.07f, 30},
+    {"IV. WHITE CLIFFS",
+     "Night. Only the lanterns light the sea. Somewhere past the white cliffs is home, and the last wishes are waiting.",
+     "Gather 13 wishes in the dark", 3, T_NIGHT, 13, 0.055f, 34},
+};
+
+// What people wished for, read as she gathers each lantern.
+static const char *WISHES[] = {
+    "for rain on grandma's beans", "that the ferry comes home", "to hear my brother laugh",
+    "for a kitten, a grey one", "that the river stays kind", "to pass the spring exams",
+    "for papa's back to mend", "a letter from the city", "that she says yes",
+    "for snow at New Year", "to see the sea once", "that old Pip sleeps well",
+    "for a good harvest", "to find my lost flute", "that we stay friends",
+    "for mama's little bakery", "to learn to swim", "for a quiet winter",
+    "that the lighthouse burns on", "a strong voice for the baby", "to dance at the festival",
+    "that nobody is lonely", "to fly, just once", "for the heron to get home",
+};
+static const int NWISH = sizeof(WISHES) / sizeof(WISHES[0]);
+
+static bool s_story = false;          // this flight is a chapter
+static int s_chapter = 0, s_unlocked = 0; // chapters 0..3; unlocked 4 = the story is done
+static uint32_t s_chBest[4];
+static int s_sel = 0;                 // title: story chapters first, then the four worlds
+static float s_drain = 0.05f;         // wind used per second
+static float s_boost = 0, s_shake = 0, s_flash = 0;
+static uint32_t s_flashCol = 0xffffff;
+static int s_wishIdx = 0;
+static bool s_built = false;
+
+static int storyItems() { return s_unlocked + 1 < 4 ? s_unlocked + 1 : 4; }
+static int titleItems() { return storyItems() + 4; }
+
 static void newFlight() {
   // Start over the lowest place found (water, if there is much of it).
   float bestH = 1e9f, bx = 4096, by = 4096;
@@ -1193,8 +1732,11 @@ static void newFlight() {
   s_x = bx; s_y = by;
   s_yaw = frand() * 2 * PI_F;
   s_alt = bestH + 44;
-  s_bank = 0; s_vz = 0; s_speed = 32; s_wind = 1; s_dist = 0;
+  s_bank = 0; s_vz = 0; s_speed = s_story ? CHAPTERS[s_chapter].speed : 32; s_wind = 1; s_dist = 0;
+  s_drain = s_story ? CHAPTERS[s_chapter].drain : 0.05f;
   s_wishes = 0; s_rings = 0; s_clock = 0; s_newBest = false;
+  s_gateUp = false; s_boost = s_shake = s_flash = 0; s_trailN = 0;
+  memset(s_flock, 0, sizeof(s_flock));
   memset(s_ring, 0, sizeof(s_ring));
   memset(s_lan, 0, sizeof(s_lan));
   memset(s_boat, 0, sizeof(s_boat));
@@ -1206,13 +1748,15 @@ static void newFlight() {
   }
   placeBoats();
   s_cam = {s_x - cosf(s_yaw) * 22, s_y - sinf(s_yaw) * 22, s_alt + 8, s_yaw, 0, FH * 0.30f};
+  resetLife();
 }
 
 static void crash(const char *why) {
   s_why = why;
   RunAudio::fx(RunAudio::Thunder);
   setMode(Mode::Dying);
-  if (s_auto) return; // the bench pilot's flights aren't kept
+  s_shake = 0.5f;
+  if (s_auto || s_story) return; // the bench pilot's flights aren't kept; chapters keep their own
   if ((uint32_t)s_wishes > s_best[s_world]) {
     s_best[s_world] = s_wishes;
     s_newBest = true;
@@ -1264,7 +1808,7 @@ static void updateFlight(float dt, bool control) {
   s_x += cosf(s_yaw) * s_speed * dt;
   s_y += sinf(s_yaw) * s_speed * dt;
   s_dist += s_speed * dt;
-  s_wind = control ? fmaxf(0, s_wind - dt * 0.05f) : 1;
+  s_wind = control ? fmaxf(0, s_wind - dt * s_drain) : 1;
 
   // Rings: crossing a ring's plane inside it.
   for (Ring &g : s_ring) {
@@ -1280,7 +1824,22 @@ static void updateFlight(float dt, bool control) {
         s_wind = fminf(1, s_wind + 0.38f);
         s_speed = fminf(60, s_speed + 0.8f);
         RunAudio::fx(RunAudio::DingTop);
-        note("On the wind!");
+        sparkBurst(g.x, g.y, g.z, g.gate ? 0xffc030 : 0x9affc0, 16);
+        s_boost = 1; s_shake = 0.25f;
+        if (g.gate && s_story && control && s_mode == Mode::Play) { // the chapter is done
+          s_flash = 1; s_flashCol = 0xfff0b0;
+          RunAudio::fx(RunAudio::DingHigh);
+          if ((uint32_t)s_wishes > s_chBest[s_chapter]) {
+            s_chBest[s_chapter] = s_wishes;
+            char k[4] = {'c', 'w', (char)('0' + s_chapter), 0};
+            s_prefs.putUInt(k, s_wishes);
+          }
+          if (s_unlocked < s_chapter + 1) { s_unlocked = s_chapter + 1; s_prefs.putUChar("ch", s_unlocked); }
+          setMode(Mode::Clear);
+        } else {
+          s_flash = 0.35f; s_flashCol = 0xd0ffe0;
+          note("On the wind!");
+        }
       } else {
         g.passT = 9; // missed: it simply goes
         RunAudio::fx(RunAudio::Bonk);
@@ -1294,20 +1853,43 @@ static void updateFlight(float dt, bool control) {
     if (g.on && (ahead < -60 || dx * dx + dy * dy > 900 * 900)) {
       float px2 = s_lastRX, py2 = s_lastRY, pz = s_lastRZ;
       spawnRing(k);
-      spawnLanterns(px2, py2, g.x, g.y, pz, g.z);
+      if (s_mode != Mode::Ending) spawnLanterns(px2, py2, g.x, g.y, pz, g.z);
     }
   }
   for (Lantern &l : s_lan) {
     if (!l.on) continue;
+    if (l.rise > 0) { // the ending: wishes let go into the sky
+      l.z += l.rise * dt;
+      l.x += 1.5f * dt;
+      if (l.z > 320) l.on = false;
+      continue;
+    }
     float dx = l.x - s_x, dy = l.y - s_y, dz = l.z - s_alt;
     if (dx * dx + dy * dy + dz * dz < 7.5f * 7.5f) {
       l.on = false;
       s_wishes++;
       s_wind = fminf(1, s_wind + 0.07f);
       RunAudio::fx(RunAudio::DingHigh);
+      sparkBurst(l.x, l.y, l.z, 0xffb050, 12);
+      if (control) {
+        char b[48];
+        snprintf(b, sizeof(b), "\"%s\"", WISHES[s_wishIdx++ % NWISH]);
+        note(b);
+      }
+      if (s_story && control && !s_gateUp && s_wishes >= CHAPTERS[s_chapter].need) { // home is near: the rings turn gold
+        s_gateUp = true;
+        for (Ring &g : s_ring) if (g.on && !g.passed) g.gate = true;
+        RunAudio::fx(RunAudio::DingTop);
+      }
     } else if (dx * dx + dy * dy > 700 * 700) {
       l.on = false;
     }
+  }
+  if (s_mode == Mode::Ending && fmodf(s_modeT, 0.18f) < dt) { // lanterns rising all round her
+    float a = frand() * 2 * PI_F, d = frange(15, 140);
+    float x = s_x + cosf(s_yaw) * 60 + cosf(a) * d, y = s_y + sinf(s_yaw) * 60 + sinf(a) * d;
+    for (Lantern &l : s_lan)
+      if (!l.on) { l = {true, x, y, groundAt(x, y) + frange(2, 20), frand() * 6, frange(4, 9)}; break; }
   }
   for (Boat &b : s_boat) {
     if (!b.on) continue;
@@ -1333,6 +1915,8 @@ static void updateCamera(float dt) {
   s_cam.h += (th - s_cam.h) * fminf(1, dt * 5);
   s_cam.roll += (-s_bank * 0.45f - s_cam.roll) * fminf(1, dt * 4);
   s_cam.horizon += (FH * 0.30f + s_vz * 0.35f - s_cam.horizon) * fminf(1, dt * 3);
+  updateMotes(dt);
+  updateFlocks(dt);
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,24 +1924,53 @@ static void updateCamera(float dt) {
 // ---------------------------------------------------------------------------
 
 static uint32_t s_usTerrain = 0, s_usThings = 0, s_usPresent = 0;
+static uint16_t *s_buf[2] = {nullptr, nullptr};
+static int s_cur = 0;
+static bool s_sendCopy = false; // the second frame is in PSRAM: only ever a copy to send
+
+// On the second core: send the last finished frame to the panel.
+static void presentJob(int, int) {
+  uint32_t t = micros();
+  HalfRes::present(s_panel, s_gfx->flipped(), s_front);
+  s_usPresent += micros() - t;
+}
 
 static void drawWorld() {
   uint32_t t0 = micros();
   drawSky();
   drawTerrain();
+  // The land is drawn and the second core is free again: it sends the last
+  // frame to the panel while this one finishes this frame.
+  if (s_front) runAsync(presentJob);
   drawReflections();
   uint32_t t1 = micros();
+  drawSmoke();
   for (const Boat &b : s_boat) if (b.on) drawBoat(b);
-  for (const Ring &g : s_ring) if (g.on) drawRing(g);
+  drawFlocks();
+  if (s_mode != Mode::Ending)
+    for (const Ring &g : s_ring) if (g.on) drawRing(g);
   for (const Lantern &l : s_lan) if (l.on) drawLantern(l);
+  drawMotes();
   float gz = groundAt(s_x, s_y), ssx, ssy, szc;
   if (s_mode != Mode::Dying && project(s_x, s_y, gz, ssx, ssy, szc)) {
     float r = 5.5f * SCALE / szc;
     float a = clampf(1 - (s_alt - gz) / 90, 0.15f, 0.6f);
     ellipse(ssx, ssy, r, r * 0.32f, rgb(0x000000), (uint8_t)(110 * a));
   }
+  bool flying = s_mode == Mode::Play || s_mode == Mode::Ending || s_mode == Mode::Clear;
+  float trail = flying ? fminf(1, clampf((fabsf(s_bank) - 0.3f) * 2.2f, 0, 1) + 0.6f * clampf((-s_vz - 14) / 14, 0, 1)) : 0;
+  drawTrails(trail);
   float tum = s_mode == Mode::Dying ? s_modeT : 0;
   drawHeron(s_x, s_y, s_alt - tum * tum * 8, s_yaw + tum * 3, s_bank + tum * 5, -s_vz * 0.012f + tum * 2, s_flap);
+  pushTrail();
+  drawFlare();
+  static uint32_t lastUs = 0;
+  uint32_t nowUs = micros();
+  float dt = lastUs ? clampf((nowUs - lastUs) / 1e6f, 0, 0.1f) : 0.03f;
+  lastUs = nowUs;
+  float rush = s_mode == Mode::Play ? clampf((-s_vz - 10) / 18, 0, 1) * 0.8f + s_boost * 0.7f : 0;
+  drawStreaks(rush, dt);
+  if (s_flash > 0) rect(0, 0, FW, FH, rgb(s_flashCol), (uint8_t)(110 * s_flash));
   s_usTerrain += t1 - t0;
   s_usThings += micros() - t1;
 }
@@ -1367,14 +1980,16 @@ static void drawHud() {
   rect(0, 0, FW, 13, rgb(0x000000), 80);
   circle(7, 6.5f, 4, rgb(0xffb050), 120);
   rect(5, 4, 4, 5, rgb(0xff8a30));
-  snprintf(b, sizeof(b), "%d", s_wishes);
-  txt(14, 3, b, 1, rgb(0xfff0d0), false);
+  if (s_story) snprintf(b, sizeof(b), "%d/%d", s_wishes, CHAPTERS[s_chapter].need);
+  else snprintf(b, sizeof(b), "%d", s_wishes);
+  txt(14, 3, b, 1, rgb(s_gateUp ? 0xffd040 : 0xfff0d0), false);
   snprintf(b, sizeof(b), "%d rings", s_rings);
   txtC(FW / 2, 3, b, 1, rgb(0xfff0d0), false);
   rect(FW - 58, 4, 52, 5, rgb(0x203040), 200);
   rect(FW - 58, 4, 52 * s_wind, 5, rgb(s_wind < 0.2f && fmodf(s_t, 0.5f) < 0.25f ? 0xff6a5a : 0x9ae0ff));
   if (s_noteT > 0 && s_mode == Mode::Play) txtC(FW / 2, 18, s_note, 1, rgb(0xfff0c8));
   if (s_wind <= 0 && s_mode == Mode::Play) txtC(FW / 2, FH - 14, "No wind! Find a ring", 1, rgb(0xff9a8a));
+  else if (s_gateUp && s_mode == Mode::Play) txtC(FW / 2, FH - 14, "Fly through a gold ring", 1, rgb(0xffd040));
 }
 
 static void card(int x, int y, int w, int h) {
@@ -1382,34 +1997,69 @@ static void card(int x, int y, int w, int h) {
   roundRect(x, y, w, 2, 1, rgb(0xff6a5a), 200);
 }
 
+static uint32_t storyTotal() {
+  uint32_t t = 0;
+  for (int i = 0; i < 4; i++) t += s_chBest[i];
+  return t;
+}
+
 static void render() {
+  waitAsync(); // the frame about to be drawn into may still be going out
   target(s_frame, FW, FH);
   setScale(1);
   s_frameNo++;
+  Cam saved = s_cam;
+  if (s_shake > 0) { // a jolt: a ring, a crash
+    float k = s_shake * s_shake * 10;
+    s_cam.horizon += frange(-k, k);
+    s_cam.roll += frange(-k, k) * 0.01f;
+  }
   drawWorld();
+  s_cam = saved;
   char b[48];
   switch (s_mode) {
     case Mode::Title: {
       txtC(FW / 2, 10, "WHITE", 2, rgb(0xfff4e4));
       txtC(FW / 2, 28, "HERON", 3, rgb(0xf2a428));
-      const World &w = WORLDS[s_pick];
-      roundRect(24, FH - 40, FW - 48, 30, 6, rgb(0x0a0a18), 150);
-      snprintf(b, sizeof(b), "<  %s  >", w.name);
-      txtC(FW / 2, FH - 36, b, 1, rgb(0xffd890));
-      if (s_best[s_pick]) snprintf(b, sizeof(b), "best %lu wishes", (unsigned long)s_best[s_pick]);
-      else snprintf(b, sizeof(b), "%s", w.line);
-      txtC(FW / 2, FH - 24, b, 1, rgb(0xe8e0f0));
+      int ns = storyItems();
+      bool story = s_sel < ns;
+      roundRect(18, FH - 44, FW - 36, 36, 6, rgb(0x0a0a18), 150);
+      txtC(FW / 2, FH - 41, story ? "STORY" : "ARCADE", 1, rgb(story ? 0xff8a7a : 0x9ae0ff));
+      if (story) {
+        const Chapter &c = CHAPTERS[s_sel];
+        snprintf(b, sizeof(b), "<  %s  >", c.title);
+        txtC(FW / 2, FH - 30, b, 1, rgb(0xffd890));
+        if (s_chBest[s_sel]) snprintf(b, sizeof(b), "%s - best %lu wishes", TOD_NAME[c.tod], (unsigned long)s_chBest[s_sel]);
+        else snprintf(b, sizeof(b), "%s - %s", TOD_NAME[c.tod], c.goal);
+      } else {
+        int w = s_sel - ns;
+        snprintf(b, sizeof(b), "<  %s  >", WORLDS[w].name);
+        txtC(FW / 2, FH - 30, b, 1, rgb(0xffd890));
+        if (s_best[w]) snprintf(b, sizeof(b), "best %lu wishes", (unsigned long)s_best[w]);
+        else snprintf(b, sizeof(b), "%s", WORLDS[w].line);
+      }
+      txtC(FW / 2, FH - 19, b, 1, rgb(0xe8e0f0));
       break;
     }
     case Mode::Story: {
       card(12, 8, FW - 24, FH - 16);
-      txtC(FW / 2, 14, "THE LONG WAY HOME", 1, rgb(0xf2a428));
-      int y = wrapC(FW / 2, 28,
-                    "Each year people light paper lanterns and let them go, each one a wish. The white heron "
-                    "gathers them on her way home across four lands.", 34, rgb(0xf4ecdc));
-      y = wrapC(FW / 2, y + 4, "Ride the rings of wind; they keep her aloft. Every lantern is a wish.", 34, rgb(0xc8d8f0));
-      wrapC(FW / 2, y + 4, "LEFT/RIGHT turn, UP/DOWN climb and dive. Never touch water or land.", 34, rgb(0xc8d8f0));
-      txtC(FW / 2, FH - 18, "SELECT go", 1, rgb(0xffd890));
+      if (s_story) {
+        const Chapter &c = CHAPTERS[s_chapter];
+        txtC(FW / 2, 14, c.title, 1, rgb(0xf2a428));
+        int y = wrapC(FW / 2, 28, c.text, 32, rgb(0xf4ecdc));
+        snprintf(b, sizeof(b), "%s, then fly", c.goal);
+        y = wrapC(FW / 2, y + 4, b, 32, rgb(0xffd890));
+        wrapC(FW / 2, y, "through a gold ring.", 32, rgb(0xffd890));
+        txtC(FW / 2, FH - 18, "SELECT fly   UP menu", 1, rgb(0xc8d8f0));
+      } else {
+        txtC(FW / 2, 14, "THE LONG WAY HOME", 1, rgb(0xf2a428));
+        int y = wrapC(FW / 2, 28,
+                      "Each year people light paper lanterns and let them go, each one a wish. The white heron "
+                      "gathers them on her way home across four lands.", 34, rgb(0xf4ecdc));
+        y = wrapC(FW / 2, y + 4, "Ride the rings of wind; they keep her aloft. Every lantern is a wish.", 34, rgb(0xc8d8f0));
+        wrapC(FW / 2, y + 4, "LEFT/RIGHT turn, UP/DOWN climb and dive. Never touch water or land.", 34, rgb(0xc8d8f0));
+        txtC(FW / 2, FH - 18, "SELECT go", 1, rgb(0xffd890));
+      }
       break;
     }
     case Mode::Play:
@@ -1429,56 +2079,150 @@ static void render() {
       txtC(FW / 2, 36, s_why, 1, rgb(0xd8c8f0));
       snprintf(b, sizeof(b), "%d", s_wishes);
       txtC(FW / 2, 50, b, 3, rgb(0xffd890));
-      txtC(FW / 2, 76, s_wishes == 1 ? "wish" : "wishes", 1, rgb(0xf4ecdc));
-      snprintf(b, sizeof(b), "%d rings, %d ri flown", s_rings, (int)(s_dist / 40));
-      txtC(FW / 2, 90, b, 1, rgb(0xc8d8f0));
-      snprintf(b, sizeof(b), "%s best %lu", W->name, (unsigned long)s_best[s_world]);
-      txtC(FW / 2, 100, b, 1, rgb(0xc8d8f0));
-      txtC(FW / 2, 112, "SELECT again  UP menu", 1, rgb(0xffd890));
+      if (s_story) {
+        snprintf(b, sizeof(b), "of %d wishes", CHAPTERS[s_chapter].need);
+        txtC(FW / 2, 76, b, 1, rgb(0xf4ecdc));
+        txtC(FW / 2, 92, CHAPTERS[s_chapter].title, 1, rgb(0xc8d8f0));
+        txtC(FW / 2, 112, "SELECT try again  UP menu", 1, rgb(0xffd890));
+      } else {
+        txtC(FW / 2, 76, s_wishes == 1 ? "wish" : "wishes", 1, rgb(0xf4ecdc));
+        snprintf(b, sizeof(b), "%d rings, %d ri flown", s_rings, (int)(s_dist / 40));
+        txtC(FW / 2, 90, b, 1, rgb(0xc8d8f0));
+        snprintf(b, sizeof(b), "%s best %lu", W->name, (unsigned long)s_best[s_world]);
+        txtC(FW / 2, 100, b, 1, rgb(0xc8d8f0));
+        txtC(FW / 2, 112, "SELECT again  UP menu", 1, rgb(0xffd890));
+      }
       break;
+    case Mode::Clear: {
+      if (s_modeT < 0.6f) break; // a moment to see her through the gate
+      card(30, 18, FW - 60, FH - 36);
+      txtC(FW / 2, 24, "CHAPTER COMPLETE", 1, rgb(0xffd040));
+      txtC(FW / 2, 36, CHAPTERS[s_chapter].title, 1, rgb(0xf4ecdc));
+      snprintf(b, sizeof(b), "%d", s_wishes);
+      txtC(FW / 2, 50, b, 3, rgb(0xffd890));
+      txtC(FW / 2, 76, "wishes gathered", 1, rgb(0xf4ecdc));
+      snprintf(b, sizeof(b), "best %lu", (unsigned long)s_chBest[s_chapter]);
+      txtC(FW / 2, 88, b, 1, rgb(0xc8d8f0));
+      if (s_chapter < 3) snprintf(b, sizeof(b), "SELECT on to %s", CHAPTERS[s_chapter + 1].title);
+      else snprintf(b, sizeof(b), "SELECT fly home");
+      txtC(FW / 2, 106, b, 1, rgb(0xffd890));
+      break;
+    }
+    case Mode::Ending: {
+      float t = s_modeT;
+      rect(0, 0, FW, 46, rgb(0x000008), (uint8_t)(120 * clampf(t / 2, 0, 1)));
+      if (t > 1) txtC(FW / 2, 6, "HOME", 2, rgb(mixHex(0x000000, 0xffd890, clampf(t - 1, 0, 1))));
+      if (t > 3)
+        wrapC(FW / 2, 24, "On the last white cliff she folds her wings. Every wish she carried rises into the dark.", 36,
+              rgb(mixHex(0x101010, 0xf4ecdc, clampf((t - 3) / 1.5f, 0, 1))));
+      if (t > 8) {
+        rect(0, FH - 30, FW, 30, rgb(0x000008), 120);
+        snprintf(b, sizeof(b), "%lu wishes carried home", (unsigned long)storyTotal());
+        txtC(FW / 2, FH - 26, b, 1, rgb(0xffd890));
+        txtC(FW / 2, FH - 14, "THE END", 1, rgb(0xff8a7a));
+      }
+      break;
+    }
   }
-  uint32_t t2 = micros();
-  HalfRes::present(s_panel, s_gfx->flipped(), s_frame);
-  s_usPresent += micros() - t2;
+  if (s_buf[1] && s_sendCopy) { // the frame is done: a copy goes out while the next is drawn here
+    waitAsync(); // the last copy must be out before this one replaces it
+    memcpy(s_buf[1], s_frame, (size_t)FW * FH * 2);
+    s_front = s_buf[1];
+  } else if (s_buf[1]) { // the frame is done: it goes out while the next is drawn
+    s_front = s_frame;
+    s_cur ^= 1;
+    s_frame = s_buf[s_cur];
+  } else {
+    uint32_t t2 = micros();
+    HalfRes::present(s_panel, s_gfx->flipped(), s_frame);
+    s_usPresent += micros() - t2;
+  }
 }
 
-static void buildWorld(int which) {
+static void buildWorld(int which, int tod) {
+  waitAsync();
   uint32_t t0 = millis();
-  makeWorld(which);
+  makeWorld(which, tod);
   makeSkyTables();
-  Serial.printf("Crane: %s made in %lu ms\n", W->name, (unsigned long)(millis() - t0));
+  s_built = true;
+  Serial.printf("Crane: %s (%s) made in %lu ms\n", W->name, TOD_NAME[tod], (unsigned long)(millis() - t0));
   newFlight();
+}
+
+static void ensureWorld(int which, int tod) {
+  if (!s_built || which != s_world || tod != s_tod) buildWorld(which, tod);
+}
+
+// A chapter: its story shows while its land is made, then waits for SELECT.
+static void startChapter(int c) {
+  s_story = true;
+  s_chapter = c;
+  s_loadTitle = CHAPTERS[c].title;
+  s_loadText = CHAPTERS[c].text;
+  ensureWorld(CHAPTERS[c].world, CHAPTERS[c].tod);
+  s_loadTitle = s_loadText = nullptr;
+  newFlight();
+  setMode(Mode::Story);
+}
+
+static void toTitle() {
+  s_story = false;
+  newFlight();
+  setMode(Mode::Title);
 }
 
 // ---------------------------------------------------------------------------
 // Public
 // ---------------------------------------------------------------------------
 
+// Fast internal memory only if plenty is left for everything else.
+static void *fastOnly(size_t n) {
+#ifndef PC_SIM
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < n + 20 * 1024) return nullptr;
+#endif
+  return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
 bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   if (s_active) return true;
   s_gfx = gfx;
   s_panel = panel;
-  s_frame = (uint16_t *)heap_caps_malloc((size_t)FW * FH * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!s_frame) s_frame = (uint16_t *)heap_caps_malloc((size_t)FW * FH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  const size_t FB = (size_t)FW * FH * 2;
+  s_buf[0] = (uint16_t *)heap_caps_malloc(FB, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s_buf[0]) s_buf[0] = (uint16_t *)heap_caps_malloc(FB, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_depth = (uint8_t *)heap_caps_malloc((size_t)FW * FH, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!s_depth) s_depth = (uint8_t *)heap_caps_malloc((size_t)FW * FH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s_mem) s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_map = (uint32_t *)heap_caps_malloc((size_t)N * N * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_clouds = (uint8_t *)heap_caps_malloc(CW * CH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_mip1 = (uint32_t *)heap_caps_malloc((size_t)N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  s_mip2 = (uint32_t *)heap_caps_malloc((size_t)N * N / 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!s_mem) s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!s_frame || !s_depth || !s_map || !s_clouds || !s_mip1 || !s_mip2 || !s_mem) {
+  // The second frame (sending one while drawing the other) and the far map
+  // go in fast memory when there's room; without them it all still works.
+#ifndef PC_SIM
+  Serial.printf("Crane: internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#endif
+  s_buf[1] = (uint16_t *)fastOnly(FB);
+  s_sendCopy = false;
+  if (!s_buf[1]) { s_buf[1] = (uint16_t *)heap_caps_malloc(FB, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); s_sendCopy = s_buf[1] != nullptr; }
+  bool mipFast = (s_mip2 = (uint32_t *)fastOnly((size_t)N * N / 4)) != nullptr;
+  if (!s_mip2) s_mip2 = (uint32_t *)heap_caps_malloc((size_t)N * N / 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_buf[0] || !s_depth || !s_map || !s_clouds || !s_mip1 || !s_mip2 || !s_mem) {
     heap_caps_free(s_mem); s_mem = nullptr;
     heap_caps_free(s_mip1); s_mip1 = nullptr;
     heap_caps_free(s_mip2); s_mip2 = nullptr;
-    heap_caps_free(s_frame); s_frame = nullptr;
+    heap_caps_free(s_buf[0]); heap_caps_free(s_buf[1]); s_buf[0] = s_buf[1] = nullptr;
     heap_caps_free(s_depth); s_depth = nullptr;
     heap_caps_free(s_map); s_map = nullptr;
     heap_caps_free(s_clouds); s_clouds = nullptr;
     Serial.println("Crane: not enough memory");
     return false;
   }
+  Serial.printf("Crane: second frame %s, far map %s\n", !s_buf[1] ? "none (one frame)" : s_sendCopy ? "a PSRAM copy" : "in fast memory", mipFast ? "in fast memory" : "in PSRAM");
+  s_cur = 0;
+  s_frame = s_buf[0];
+  s_front = nullptr;
 #ifndef PC_SIM
   if (!s_worker) {
     s_go = xSemaphoreCreateBinary();
@@ -1490,10 +2234,20 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   for (int i = 0; i < 4; i++) {
     char k[3] = {'b', (char)('0' + i), 0};
     s_best[i] = s_prefs.getUInt(k, 0);
+    char k2[4] = {'c', 'w', (char)('0' + i), 0};
+    s_chBest[i] = s_prefs.getUInt(k2, 0);
   }
+  s_unlocked = s_prefs.getUChar("ch", 0);
+  if (s_unlocked > 4) s_unlocked = 4;
   s_rng = esp_random() | 1;
-  s_pick = s_prefs.getUChar("world", 0) & 3;
-  buildWorld(s_pick);
+  s_wishIdx = (int)(esp_random() % NWISH);
+  s_sel = s_prefs.getUChar("sel", 0);
+  if (s_sel >= titleItems()) s_sel = 0;
+  s_built = false;
+  s_story = false;
+  int ns = storyItems();
+  if (s_sel < ns) ensureWorld(CHAPTERS[s_sel].world, CHAPTERS[s_sel].tod);
+  else ensureWorld(s_sel - ns, T_DAY);
   s_t = 0;
   s_auto = false;
   setMode(Mode::Title);
@@ -1508,9 +2262,12 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
 
 void exit() {
   if (!s_active) return;
+  waitAsync();
   RunAudio::stop();
   s_prefs.end();
-  heap_caps_free(s_frame); s_frame = nullptr;
+  heap_caps_free(s_buf[0]); heap_caps_free(s_buf[1]);
+  s_buf[0] = s_buf[1] = nullptr;
+  s_frame = s_front = nullptr;
   heap_caps_free(s_depth); s_depth = nullptr;
   heap_caps_free(s_map); s_map = nullptr;
   heap_caps_free(s_clouds); s_clouds = nullptr;
@@ -1534,12 +2291,12 @@ void exit() {
 bool active() { return s_active; }
 bool wantsExit() { return s_exit; }
 bool wantsAudioPower() { return s_active && RunAudio::running(); }
-const uint16_t *frameBuffer() { return s_frame; }
+const uint16_t *frameBuffer() { return s_front ? s_front : s_frame; }
 
 // Bench: first press, the pilot flies the world on show; each press after
 // makes and flies the next world.
 void benchAutopilot() {
-  if (s_auto) { s_pick = (s_world + 1) & 3; buildWorld(s_pick); }
+  if (s_auto) { s_story = false; buildWorld((s_world + 1) & 3, T_DAY); }
   s_auto = true;
   newFlight();
   setMode(Mode::Play);
@@ -1552,32 +2309,50 @@ void pause() {
 void key(const InputEvent &ev) {
   if (!ev.pressed || ev.repeat) return;
   switch (s_mode) {
-    case Mode::Title:
-      if (ev.key == Key::Left) s_pick = (s_pick + 3) & 3;
-      else if (ev.key == Key::Right) s_pick = (s_pick + 1) & 3;
+    case Mode::Title: {
+      int n = titleItems(), ns = storyItems();
+      if (ev.key == Key::Left) s_sel = (s_sel + n - 1) % n;
+      else if (ev.key == Key::Right) s_sel = (s_sel + 1) % n;
       else if (ev.key == Key::Select) {
-        if (s_pick != s_world) { buildWorld(s_pick); s_prefs.putUChar("world", s_pick); }
-        if (s_storySeen) { newFlight(); setMode(Mode::Play); }
-        else setMode(Mode::Story);
+        s_prefs.putUChar("sel", s_sel);
+        if (s_sel < ns) startChapter(s_sel);
+        else {
+          s_story = false;
+          ensureWorld(s_sel - ns, T_DAY);
+          if (s_storySeen) { newFlight(); setMode(Mode::Play); }
+          else setMode(Mode::Story);
+        }
       } else if (ev.key == Key::Up) {
         s_exit = true;
       }
       break;
+    }
     case Mode::Story:
-      if (ev.key == Key::Select) { s_storySeen = true; newFlight(); setMode(Mode::Play); }
-      else if (ev.key == Key::Up) setMode(Mode::Title);
+      if (ev.key == Key::Select) { if (!s_story) s_storySeen = true; newFlight(); setMode(Mode::Play); }
+      else if (ev.key == Key::Up) toTitle();
       break;
     case Mode::Play:
       if (ev.key == Key::Select) pause();
       break;
     case Mode::Paused:
       if (ev.key == Key::Select) setMode(Mode::Play);
-      else if (ev.key == Key::Up) { newFlight(); setMode(Mode::Title); }
+      else if (ev.key == Key::Up) toTitle();
       break;
     case Mode::Over:
       if (s_modeT < 0.6f) break;
       if (ev.key == Key::Select) { newFlight(); setMode(Mode::Play); }
-      else if (ev.key == Key::Up) { newFlight(); setMode(Mode::Title); }
+      else if (ev.key == Key::Up) toTitle();
+      break;
+    case Mode::Clear:
+      if (s_modeT < 1.0f) break;
+      if (ev.key == Key::Select) {
+        if (s_chapter < 3) startChapter(s_chapter + 1);
+        else { s_gateUp = false; for (Ring &g : s_ring) g.gate = false; setMode(Mode::Ending); }
+      } else if (ev.key == Key::Up) toTitle();
+      break;
+    case Mode::Ending:
+      if (s_modeT < 6) break;
+      if (ev.key == Key::Select || ev.key == Key::Up) { s_sel = 0; s_prefs.putUChar("sel", 0); toTitle(); }
       break;
     default:
       break;
@@ -1594,6 +2369,9 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   s_t += dt;
   s_modeT += dt;
   if (s_noteT > 0) s_noteT -= dt;
+  s_boost = fmaxf(0, s_boost - dt * 1.4f);
+  s_shake = fmaxf(0, s_shake - dt);
+  s_flash = fmaxf(0, s_flash - dt * 3);
 
   bool play = s_mode == Mode::Play;
   s_steer = (input.held(Key::Right) ? 1.0f : 0) - (input.held(Key::Left) ? 1.0f : 0);
@@ -1604,7 +2382,7 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     InputEvent tap = {Key::Select, true, false};
     key(tap);
   }
-  if (play || s_mode == Mode::Title || s_mode == Mode::Story) {
+  if (play || s_mode == Mode::Title || s_mode == Mode::Story || s_mode == Mode::Clear || s_mode == Mode::Ending) {
     s_clock += dt;
     updateFlight(dt, play);
     updateCamera(dt);
@@ -1625,6 +2403,8 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
 
 #ifdef PC_SIM
 const uint32_t *debugMap() { return s_map; }
+int debugMode() { return (int)s_mode; }
+void debugBuild(int w, int tod) { s_story = false; buildWorld(w, tod); s_auto = true; newFlight(); setMode(Mode::Play); }
 #endif
 
 } // namespace Crane
