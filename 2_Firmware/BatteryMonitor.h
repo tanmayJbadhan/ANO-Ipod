@@ -55,5 +55,8 @@ private:
   static bool _boostWanted;
   static int _lastPct;
   static unsigned long _lastReadMs;
+  static unsigned long _lastStepMs;
+  static float _ocvMv;
+  static bool _seeded;
   static int voltageToPercent(float mv);
 };

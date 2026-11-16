@@ -10,8 +10,11 @@ bool BatteryMonitor::_onUsb = false;
 bool BatteryMonitor::_boostOn = false;
 int BatteryMonitor::_lastPct = 0;
 unsigned long BatteryMonitor::_lastReadMs = 0;
+unsigned long BatteryMonitor::_lastStepMs = 0;
+float BatteryMonitor::_ocvMv = 0;
+bool BatteryMonitor::_seeded = false;
 
-static constexpr unsigned long REFRESH_MS = 4000;
+static constexpr unsigned long REFRESH_MS = 2000;
 
 // Same shared I2C bus as touch/ANO (different address, no conflict).
 static std::shared_ptr<Arduino_IIC_DriveBus> battBus =
@@ -184,6 +187,21 @@ int BatteryMonitor::voltageToPercent(float mv) {
   return 0;
 }
 
+// Why the old readout jumped on plug/unplug: the voltage at the cell is
+// not its resting voltage. Charging current pushes it UP (I x internal
+// resistance, ~100 mV at the ~450 mA this board charges at) and load pulls
+// it DOWN - and on the flat middle of a LiPo curve 50 mV is ~20%. So the
+// estimate here (1) takes the charge current back out using the charger's
+// own current ADC, (2) adds back a rough load sag on battery, (3) smooths
+// over ~20 s, and (4) only lets the shown number move the way physics
+// allows - up while charging, down on battery - a step at a time.
+static constexpr float BATT_RES_OHM = 0.20f;  // cell + connector + traces
+static constexpr float BASE_SAG_MV = 20.0f;   // screen + ESP32 on battery
+static constexpr float BOOST_SAG_MV = 30.0f;  // extra while the DAC boost runs
+static constexpr float SMOOTHING = 0.1f;      // per 2 s read, ~20 s settle
+static constexpr unsigned long STEP_UP_MS = 15000;   // charging: max 1% / 15 s
+static constexpr unsigned long STEP_DOWN_MS = 20000; // battery: max 1% / 20 s
+
 void BatteryMonitor::poll() {
   if (!_found) return;
 
@@ -194,7 +212,56 @@ void BatteryMonitor::poll() {
   double mv = sy6970->IIC_Read_Device_Value(sy6970->Arduino_IIC_Power::Value_Information::POWER_BATTERY_VOLTAGE);
   // Sanity-guard against a garbage/no-battery-attached reading rather than
   // showing a nonsense percentage - keep the last good value instead.
-  if (mv > 2500 && mv < 4300) {
-    _lastPct = voltageToPercent((float)mv);
+  if (!(mv > 2500 && mv < 4400)) return;
+
+  String st = sy6970->IIC_Read_Device_State(
+      sy6970->Arduino_IIC_Power::Status_Information::POWER_CHARGING_STATUS);
+  if (st.startsWith("->")) return;
+  bool charging = st == "Pre Chargeing" || st == "Fast Charging";
+  bool full = st == "Charge Termination Done";
+
+  float ocv = (float)mv;
+  int ichg = 0;
+  if (charging) {
+    ichg = (int)sy6970->IIC_Read_Device_Value(
+        sy6970->Arduino_IIC_Power::Value_Information::POWER_CHARGING_CURRENT);
+    if (ichg < 0 || ichg > 3000) ichg = 0;
+    ocv -= ichg * BATT_RES_OHM;
+  } else if (!_onUsb) {
+    ocv += BASE_SAG_MV + (_boostOn ? BOOST_SAG_MV : 0.0f);
+  }
+
+  if (!_seeded) {
+    _ocvMv = ocv;
+  } else {
+    _ocvMv += (ocv - _ocvMv) * SMOOTHING;
+  }
+  int target = full ? 100 : voltageToPercent(_ocvMv);
+
+  if (!_seeded) {
+    _lastPct = target;
+    _lastStepMs = now;
+    _seeded = true;
+  } else if (charging || full) {
+    // Only ever climbs while charging.
+    if (target > _lastPct && now - _lastStepMs >= STEP_UP_MS) {
+      _lastPct++;
+      _lastStepMs = now;
+    }
+  } else if (!_onUsb) {
+    // Only ever falls on battery.
+    if (target < _lastPct && now - _lastStepMs >= STEP_DOWN_MS) {
+      _lastPct--;
+      _lastStepMs = now;
+    }
+  }
+
+  static unsigned long lastLog = 0;
+  static int lastLoggedPct = -1;
+  if (_lastPct != lastLoggedPct || now - lastLog > 60000) {
+    Serial.printf("batt: %d mV raw, %d mA chg, %d mV est -> %d%% (shown %d%%) %s\n",
+                  (int)mv, ichg, (int)_ocvMv, target, _lastPct, st.c_str());
+    lastLog = now;
+    lastLoggedPct = _lastPct;
   }
 }
