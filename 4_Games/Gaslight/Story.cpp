@@ -249,11 +249,16 @@ quill: I've packed you lanterns for catching, and two tonics. Mind you come home
 ? !has_partner #quill_plain
 quill(1): Home again. Sit down a minute, love. Your $p looks done in.
 > Rest (heal your team) #quill_rest
+> [has_partner] Swap creatures #quill_care
 > Save the case #quill_save
 > Ask about the Professor #quill_vane
 > Never mind #quill_bye
 #quill_plain
 quill: Off you go, love.
+@end
+#quill_care
+quill(1): Let's see who's going out with you today, and who's staying in by my fire.
+@care
 @end
 #quill_rest
 @heal
@@ -896,7 +901,15 @@ halloran: Find whoever's singing first. Then I'll take you out to the Rock.
 -: Three tall shapes on the crown of the Rock, grey as the stone. Bird-wings folded. Mouths open. No sound comes out.
 ? sirens_lost #sir_lost
 > [clue:song_cylinder] Play the cylinder for them #sir_free
+> [!clue:song_cylinder] Sail back to town #sir_back
 > Wait #desk_bye
+#sir_back
+LOGIC: Their voices were pressed into wax. Without that singing cylinder you've nothing to give them. The gramophone at the Drowned Lantern, or the singer herself, will know where it is.
+-: Halloran's boat takes you back across the grey water.
+@fade out
+@warp lodge 6 4 N
+@fade in
+@end
 #sir_free
 -: You set the cylinder spinning. The song pours out, and the Sisters lean toward it like flowers to the sun.
 @flash

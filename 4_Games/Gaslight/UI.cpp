@@ -132,6 +132,10 @@ static const HelpPage HELP[] = {
      "Choose Fight to use a move, Team to swap creatures, Bag for items, or Run from wild ones. "
      "Some moves are very effective against some types: the battle tells you. "
      "Weaken a wild creature, then throw a lantern from the Bag to catch it."},
+    {"Your creatures",
+     "You can take six creatures with you. When your team is full, new catches go to Mrs. Quill's house. "
+     "To swap them, talk to Mrs. Quill or any inn keeper and choose Swap creatures: pick one, then another to "
+     "trade places. Creatures coming back from Mrs. Quill's are rested."},
     {"Staying strong",
      "Rest at Mrs. Quill's or a town inn to heal your team. Tall grass hides wild creatures: battling them makes "
      "your team stronger. Lose a battle and you wake at the inn. Save from the menu."},
@@ -191,11 +195,74 @@ static void back() {
     case P_BOARD: if (s_pick >= 0) { s_pick = -1; return; } break;
     case P_ACCUSE: if (s_step > 0) { s_step--; s_sel = 0; s_first = 0; return; } break;
     case P_INTERRO: if (s_sub) { s_sub = 0; return; } break;
+    case P_CARE: if (s_pick >= 0) { s_pick = -1; return; } break;
     default: break;
   }
   bool fromPause = s_fromPause;
   close();
   if (fromPause) { open(P_PAUSE); s_fromScript = false; }
+}
+
+// --- Mrs. Quill's care: swapping creatures between the team and the house --------------------------
+static const int CARE_ROWS = 7;
+static int careRows(int side) {
+  if (side == 0) return g_nParty + (g_nParty < PARTY ? 1 : 0);
+  return g_nBox + (g_nBox < BOX ? 1 : 0);
+}
+static void careScroll() {
+  if (s_sel < s_first) s_first = s_sel;
+  if (s_sel >= s_first + CARE_ROWS) s_first = s_sel - CARE_ROWS + 1;
+}
+static Mon *careMon(int side, int i) {
+  if (side == 0) return i < g_nParty ? &g_party[i] : nullptr;
+  return i < g_nBox ? &g_box[i] : nullptr;
+}
+static void careRest(Mon &m) { m.hp = (uint16_t)statsOf(m).hp; m.status = 0; }
+static void careAct() {
+  Mon *here = careMon(s_sub, s_sel);
+  if (s_pick < 0) {
+    if (!here) { note("Pick a creature first, then this empty slot to move it here."); return; }
+    s_pick = s_sub * 100 + s_sel;
+    sfx(RunAudio::Tick);
+    return;
+  }
+  int ps = s_pick / 100, pi = s_pick % 100;
+  s_pick = -1;
+  if (ps == s_sub && pi == s_sel) return; // picked twice: put it down
+  Mon *from = careMon(ps, pi);
+  if (!from) return;
+  char msg[96];
+  if (here) {
+    // swap the two (within one side it just changes the order)
+    Mon t = *from; *from = *here; *here = t;
+    if (ps != s_sub) careRest(ps == 0 ? *from : *here); // whoever comes out of the house is rested
+    if (ps == s_sub) snprintf(msg, sizeof(msg), "%s and %s swap places.", SPECIES[here->sp].name, SPECIES[from->sp].name);
+    else {
+      const Mon &out = ps == 0 ? *here : *from, &in = ps == 0 ? *from : *here; // out: now at Mrs. Quill's
+      snprintf(msg, sizeof(msg), "%s joins your team. %s stays with Mrs. Quill.", SPECIES[in.sp].name, SPECIES[out.sp].name);
+    }
+  } else {
+    // into a free slot on the other side
+    if (ps == s_sub) return;
+    if (ps == 0) {
+      if (g_nParty <= 1) { note("You can't send away your last creature."); return; }
+      Mon m = *from;
+      for (int i = pi; i < g_nParty - 1; i++) g_party[i] = g_party[i + 1];
+      g_nParty--;
+      g_box[g_nBox++] = m;
+      snprintf(msg, sizeof(msg), "%s stays with Mrs. Quill.", SPECIES[m.sp].name);
+    } else {
+      Mon m = *from;
+      for (int i = pi; i < g_nBox - 1; i++) g_box[i] = g_box[i + 1];
+      g_nBox--;
+      careRest(m);
+      g_party[g_nParty++] = m;
+      snprintf(msg, sizeof(msg), "%s joins your team, rested and ready.", SPECIES[m.sp].name);
+    }
+    s_sel = clampi(s_sel, 0, careRows(s_sub) - 1);
+  }
+  sfx(RunAudio::Ding);
+  note(msg);
 }
 
 void key(Btn b) {
@@ -259,6 +326,16 @@ void key(Btn b) {
     case P_SKILLS:
       if (b == NEXT || b == B_LEFT || b == B_OK) close();
       break;
+    case P_CARE: {
+      // two lists side by side: your team (s_sub 0) and Mrs. Quill's care (s_sub 1);
+      // each ends in a free slot while there's room
+      int rows = careRows(s_sub);
+      if (b == B_LEFT) { s_sub ^= 1; s_sel = clampi(s_sel, 0, careRows(s_sub) - 1); s_first = 0; careScroll(); }
+      else if (b == B_UP) { s_sel = (s_sel + rows - 1) % rows; careScroll(); }
+      else if (b == NEXT) { s_sel = (s_sel + 1) % rows; careScroll(); }
+      else if (b == B_OK) careAct();
+      break;
+    }
     case P_HELP:
       // Right or Centre: the next page (closing after the last); Up or Left: the one before
       if (b == NEXT || b == B_OK) { if (s_sel + 1 < N_HELP) s_sel++; else back(); }
@@ -351,6 +428,7 @@ void wheel(int d) {
   switch (s_p) {
     case P_PAUSE: moveSel(d, N_PAUSE, 10); break;
     case P_HELP: s_sel = clampi(s_sel + d, 0, N_HELP - 1); break;
+    case P_CARE: { int rows = careRows(s_sub); s_sel = (s_sel + (d > 0 ? 1 : rows - 1)) % rows; careScroll(); break; }
     case P_TEAM: moveSel(d, g_nParty, 6); break;
     case P_BAG: moveSel(d, I_COUNT, 7); break;
     case P_CASEBOOK: moveSel(d, s_nList, 7); break;
@@ -503,6 +581,34 @@ static void drawHelp() {
   text(F_BOLD, 24, 40, p.title, Col::AMBER);
   wrap(F_SMALL, 24, 76, W - 48, p.body, Col::CREAM, Col::AMBER, 22, 8);
   textC(F_SMALL, W / 2, H - 36, s_sel + 1 < N_HELP ? "Right: next    Up: back a page    Down: close" : "Centre or Down: close", Col::DIM);
+}
+
+static void drawCare() {
+  backdrop();
+  title("Swap creatures");
+  for (int side = 0; side < 2; side++) {
+    int x = side == 0 ? 8 : W / 2 + 4, w = W / 2 - 12;
+    char head[40];
+    if (side == 0) snprintf(head, sizeof(head), "Your team  %d/%d", g_nParty, PARTY);
+    else snprintf(head, sizeof(head), "Mrs. Quill's  %d", g_nBox);
+    text(F_SMALL, x + 4, 42, head, s_sub == side ? Col::AMBER : Col::DIM);
+    int rows = careRows(side), first = side == s_sub ? s_first : 0;
+    for (int r = 0; r < CARE_ROWS && first + r < rows; r++) {
+      int i = first + r, y = 66 + r * 27;
+      bool cur = side == s_sub && i == s_sel, picked = s_pick == side * 100 + i;
+      panel(x, y, w, 25, cur ? c565(0x34302A) : c565(0x161A22), 230, picked ? Col::AMBER : cur ? Col::BRASS : c565(0x3A3428));
+      const Mon *m = careMon(side, i);
+      if (!m) { text(F_SMALL, x + 10, y + 1, side == 0 ? "(room for one more)" : "(free space)", Col::DIM); continue; }
+      drawMon2D(m->sp, x + 15, y + 12, 11, m->seed);
+      fit(F_SMALL, x + 32, y + 1, w - 90, SPECIES[m->sp].name, picked ? Col::AMBER : Col::CREAM);
+      char lv[12];
+      snprintf(lv, sizeof(lv), "Lv%d", m->lvl);
+      text(F_SMALL, x + w - 8 - textW(F_SMALL, lv), y + 1, lv, Col::DIM);
+    }
+    if (side == s_sub && first > 0) textC(F_SMALL, x + w / 2, 52, "^", Col::DIM);
+    if (side == s_sub && first + CARE_ROWS < rows) textC(F_SMALL, x + w / 2, 66 + CARE_ROWS * 27 - 6, "v", Col::DIM);
+  }
+  textC(F_SMALL, W / 2, H - 24, s_pick >= 0 ? "Centre another to swap, or a free slot to move" : "Centre: pick   Left: other side   Down: done", Col::DIM);
 }
 
 static void drawSkills() {
@@ -683,6 +789,7 @@ void draw() {
     case P_BAG: drawBag(); break;
     case P_SKILLS: drawSkills(); break;
     case P_HELP: drawHelp(); break;
+    case P_CARE: drawCare(); break;
     case P_CASEBOOK: drawCasebook(); break;
     case P_BOARD: drawBoard(); break;
     case P_ACCUSE: drawAccuse(); break;

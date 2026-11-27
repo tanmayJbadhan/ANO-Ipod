@@ -475,6 +475,7 @@ static void exec(char *line) {
   }
   if (!strcmp(w, "title")) { s_state = SS_IDLE; g_mode = Mode::Title; g_fade = 1; return; }
   if (!strcmp(w, "team")) { s_state = SS_EXTERNAL; UI::open(UI::P_TEAM); return; }
+  if (!strcmp(w, "care")) { s_state = SS_EXTERNAL; UI::open(UI::P_CARE); return; }
   if (!strcmp(w, "chatter")) {
     // a generated line for this kind of speaker, or the written one after it
     static char line[120];

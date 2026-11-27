@@ -58,8 +58,13 @@ conductor: Right you are.
 #innkeeper
 innkeeper(1): Welcome, traveller. A bed, a meal, a bath for your creatures?
 > Rest (heal your team) #inn_rest
+> Swap creatures #inn_care
 > Save the case #inn_save
 > Never mind #inn_bye
+#inn_care
+innkeeper: We send word to Mrs. Quill's by the evening train. Who's coming, who's going?
+@care
+@end
 #inn_rest
 @heal
 -: You sleep like the dead, and wake feeling alive. Your team is rested.

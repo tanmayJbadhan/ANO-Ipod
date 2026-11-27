@@ -274,7 +274,7 @@ int wildFor(int table, int &lvl);
 // menus and detective panels (UI.cpp)
 namespace UI {
 enum Panel : uint8_t { P_NONE, P_PAUSE, P_TEAM, P_BAG, P_CASEBOOK, P_BOARD, P_ACCUSE, P_INTERRO, P_SKILLS, P_SAVE,
-                       P_OBSERVE, P_MAP, P_HELP };
+                       P_OBSERVE, P_MAP, P_HELP, P_CARE };
 void open(Panel p, const char *arg = nullptr);
 bool active();
 Panel current();

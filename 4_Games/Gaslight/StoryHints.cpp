@@ -42,7 +42,11 @@ LOGIC: If his creatures are too strong, train in the tall grass on Gull Cliffs (
 @end
 
 #h_c1_rock
+? !clue:song_cylinder #h_c1_cylinder
 LOGIC: Talk to Captain Halloran at the Tide Lodge: he'll sail you to Wailing Rock. On the Rock, play the singing cylinder for the Sisters.
+@end
+#h_c1_cylinder
+LOGIC: The Sisters need their song back, and it's on a wax cylinder. Find it at the Drowned Lantern: examine the gramophone, or catch the singer Marisol in a lie. Then ask Captain Halloran at the Tide Lodge to take you to Wailing Rock.
 @end
 
 #h_sa
