@@ -1455,7 +1455,14 @@ static void composeBand(uint16_t *buf, int top) {
       int rEnd = edge >> 4;                       // rows wholly above it
       if (rEnd > bottom) rEnd = bottom;
       if (rEnd > r) {
-        if (k < 0) for (int rr = r; rr < rEnd; rr++, p += SW) *p = skyAt(X, rr);
+        if (k < 0) {
+          // The sky changes slowly down a column: one value for each pair of rows.
+          for (int rr = r; rr < rEnd; rr += 2) {
+            uint16_t c = skyAt(X, rr);
+            *p = c; p += SW;
+            if (rr + 1 < rEnd) { *p = c; p += SW; }
+          }
+        }
         else { fillSpan(C, k, n, X, r, rEnd, p); p += SW * (rEnd - r); }
         r = rEnd;
       }
@@ -1504,15 +1511,16 @@ static void glyphBand(uint16_t *buf, int top, int lx, int ly, unsigned char ch, 
 static void replayBand(uint16_t *buf, int top) {
   Raster::target(buf, SW, BAND_H, top);
   Raster::setScale(2);
-  Raster::smooth(true);
+  // Hard edges: at full resolution they are already fine, and smoothing
+  // every shape in every band cost about a fifth of the frame.
+  Raster::smooth(false);
   for (int k = 0; k < s_nOps; k++) {
     const Op &o = s_ops[k];
     if (o.y1 < top || o.y0 >= top + BAND_H) continue;
     const float *f = s_fpool + o.at;
     switch (o.kind) {
       case OP_POLY:
-        if (o.size) { Raster::smooth(false); Raster::poly(f, o.n, o.c, o.a); Raster::smooth(true); }
-        else Raster::poly(f, o.n, o.c, o.a);
+        Raster::poly(f, o.n, o.c, o.a);
         break;
       case OP_LINE: Raster::line(f[0], f[1], f[2], f[3], f[4], o.c, o.a); break;
       case OP_ELLIPSE: Raster::ellipse(f[0], f[1], f[2], f[3], o.c, o.a); break;
