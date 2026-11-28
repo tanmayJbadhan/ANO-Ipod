@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jigglypuff · a handmade pocket music console</title>
+<meta name="description" content="A handmade pocket music console on an ESP32-S3: your music library on a hi-fi DAC, nine original games, and songs added from your phone, in a liquid-glass theme.">
+<meta property="og:title" content="Jigglypuff · a handmade pocket music console">
+<meta property="og:description" content="Music on a hi-fi DAC, nine original games, songs from your phone. Built by hand on an ESP32-S3.">
+<meta property="og:image" content="img/home-screen.png">
+<meta name="theme-color" content="#0a0610">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23ff6fae'/><circle cx='11' cy='14' r='3' fill='%23fff'/><circle cx='21' cy='14' r='3' fill='%23fff'/><circle cx='11.6' cy='14.4' r='1.6' fill='%2329a3a3'/><circle cx='21.6' cy='14.4' r='1.6' fill='%2329a3a3'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Inter:wght@400;500;600&family=Silkscreen&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+
+<header class="nav">
+  <a class="brand" href="#top"><span class="brand-dot"></span>Jigglypuff</a>
+  <nav>
+    <a href="#music">Music</a>
+    <a href="#games">Games</a>
+    <a href="#songs">Add songs</a>
+    <a href="#inside">Inside</a>
+    <a href="#build">Build one</a>
+  </nav>
+  <a class="btn btn-small" href="https://github.com/tanmayJbadhan/ANO-Ipod">GitHub</a>
+</header>
+
+<main id="top">
+
+<!-- HERO -->
+<section class="hero">
+  <div class="hero-text">
+    <p class="pixel-label">ESP32-S3 · AMOLED · hi-fi DAC</p>
+    <h1>A pocket music console,<br><span class="grad">made by hand.</span></h1>
+    <p class="lede">Jigglypuff plays your whole music library through a proper DAC, holds nine original games, and takes new songs straight from your phone. Everything is wrapped in a liquid-glass theme in Jigglypuff pink. It started as a gift.</p>
+    <div class="hero-cta">
+      <a class="btn" href="#games">See the games</a>
+      <a class="btn btn-ghost" href="#build">Build your own</a>
+    </div>
+  </div>
+  <div class="hero-photo">
+    <div class="photo-glow"></div>
+    <img src="img/home-screen.png" alt="The Jigglypuff console standing on a desk, showing its Home screen with Music, Games and Add songs tiles" width="702" height="805">
+  </div>
+</section>
+
+<div class="stats">
+  <div><b>9</b><span>original games</span></div>
+  <div><b>456×280</b><span>AMOLED, touch</span></div>
+  <div><b>4</b><span>formats: MP3 · M4A · FLAC · WAV</span></div>
+  <div><b>2700</b><span>mAh battery</span></div>
+</div>
+
+<!-- MUSIC -->
+<section id="music" class="section">
+  <div class="section-head">
+    <p class="pixel-label">01 · Music</p>
+    <h2>Your whole library, in your pocket.</h2>
+    <p>Put songs on the microSD card in any folders you like. The console reads the tags inside each file and sorts everything by artist, album and playlist.</p>
+  </div>
+
+  <div class="music-row">
+    <figure class="screen"><img src="img/screen-home-playing.png" alt="Home screen with a song playing" loading="lazy"><figcaption>Home, with a song playing</figcaption></figure>
+    <figure class="screen"><img src="img/screen-music-menu.png" alt="The Music menu" loading="lazy"><figcaption>Now playing · Artists · Albums · Playlists</figcaption></figure>
+    <figure class="screen"><img src="img/screen-now-playing.png" alt="The Now playing screen" loading="lazy"><figcaption>The player</figcaption></figure>
+  </div>
+
+  <div class="features">
+    <div class="glass feature">
+      <h3>Hi-fi sound</h3>
+      <p>A PCM5122 DAC drives wired earbuds. It plays MP3, M4A/AAC, FLAC and WAV.</p>
+    </div>
+    <div class="glass feature">
+      <h3>Wheel for volume</h3>
+      <p>Tap Left or Right to skip a song, hold them to scrub through it, and turn the wheel to set the volume.</p>
+    </div>
+    <div class="glass feature">
+      <h3>Playlists anywhere</h3>
+      <p>Press Down on any song to add it to a playlist, from a list or from the player.</p>
+    </div>
+    <div class="glass feature">
+      <h3>Lock and pick up again</h3>
+      <p>Hold Down to turn the screen off while the music keeps playing. Turn the wheel to wake it exactly where you left it.</p>
+    </div>
+  </div>
+</section>
+
+<!-- GAMES -->
+<section id="games" class="section">
+  <div class="section-head">
+    <p class="pixel-label">02 · Games</p>
+    <h2>Nine games, no image files.</h2>
+    <p>Every picture is drawn from shapes and every sound is synthesised live. Pick a game, then flip through its screens with the arrows, your mouse wheel or the keyboard.</p>
+  </div>
+
+  <div class="arcade">
+    <div class="viewer">
+      <div class="bezel">
+        <img id="viewer-img" src="img/screen-gaslight-fogmouth.png" alt="">
+        <button class="nav-arrow left" id="prev" aria-label="Previous screen">&#8249;</button>
+        <button class="nav-arrow right" id="next" aria-label="Next screen">&#8250;</button>
+      </div>
+      <div class="dots" id="dots"></div>
+      <div class="viewer-info">
+        <h3 id="game-title">Gaslight &amp; Griffins</h3>
+        <p class="game-tag" id="game-tag"></p>
+        <p id="game-desc"></p>
+      </div>
+    </div>
+    <ul class="game-list" id="game-list" role="listbox" aria-label="Games"></ul>
+  </div>
+  <p class="more">Rules, stories and controls for every game are in <a href="https://github.com/tanmayJbadhan/ANO-Ipod/tree/main/4_Games">4_Games/</a>.</p>
+</section>
+
+<!-- SONGS -->
+<section id="songs" class="section">
+  <div class="section-head">
+    <p class="pixel-label">03 · Add songs</p>
+    <h2>Add songs from your phone. No cable needed.</h2>
+  </div>
+  <div class="steps">
+    <div class="glass step">
+      <span class="step-n">1</span>
+      <h3>Open <em>Add songs</em></h3>
+      <p>Pick the third tile on the Home screen. The console joins Wi-Fi and waits for you.</p>
+    </div>
+    <div class="glass step">
+      <span class="step-n">2</span>
+      <h3>Go to <code>jigglypuff.local</code></h3>
+      <p>Open it in any browser on the same Wi-Fi. Drop music files on the page and they go straight onto the card.</p>
+    </div>
+    <div class="glass step">
+      <span class="step-n">3</span>
+      <h3>Tidy up in <code>/organize</code></h3>
+      <p>Fix missing artists and titles, merge or rename albums, build playlists, and play any song in the browser while you edit.</p>
+    </div>
+  </div>
+  <p class="more">Untagged files? <a href="https://github.com/tanmayJbadhan/ANO-Ipod/blob/main/3_Music_App/tools/autotag.py">autotag.py</a> looks them up on MusicBrainz and iTunes and fills in the details.</p>
+</section>
+
+<!-- INSIDE -->
+<section id="inside" class="section">
+  <div class="section-head">
+    <p class="pixel-label">04 · Inside</p>
+    <h2>Six parts, a 3D-printed case and plenty of jumper wire.</h2>
+  </div>
+
+  <div class="inside">
+    <div class="parts">
+      <div class="glass part"><span class="part-k">Brain</span><b>LilyGo T-Display-S3 AMOLED 1.64"</b><p>ESP32-S3 with 16 MB flash and 8 MB PSRAM. It has a 280×456 AMOLED used sideways, plus touch and a battery charger.</p></div>
+      <div class="glass part"><span class="part-k">Controls</span><b>Adafruit ANO rotary encoder</b><p>An iPod-style click wheel with five buttons, connected over I²C.</p></div>
+      <div class="glass part"><span class="part-k">Sound</span><b>Waveshare PCM5122 DAC</b><p>A proper audio DAC for wired earbuds.</p></div>
+      <div class="glass part"><span class="part-k">Storage</span><b>Adafruit microSD breakout</b><p>Holds a 128 GB card with the music library.</p></div>
+      <div class="glass part"><span class="part-k">Power</span><b>2700 mAh LiPo</b><p>Charges over USB-C, with a battery percentage that stays steady when you plug in or unplug.</p></div>
+      <div class="glass part"><span class="part-k">Case</span><b>3D-printed</b><p>Three STL parts, held together with M2 threaded inserts and screws.</p></div>
+    </div>
+
+    <div class="controls glass">
+      <h3>The wheel</h3>
+      <div class="wheel-wrap">
+        <svg class="wheel" viewBox="0 0 200 200" aria-hidden="true">
+          <circle class="w-ring" data-part="wheel" cx="100" cy="100" r="92"/>
+          <circle class="w-inner" cx="100" cy="100" r="62"/>
+          <path class="w-btn" data-part="up" d="M100 14 l10 16 h-20z"/>
+          <path class="w-btn" data-part="down" d="M100 186 l10 -16 h-20z"/>
+          <path class="w-btn" data-part="left" d="M14 100 l16 -10 v20z"/>
+          <path class="w-btn" data-part="right" d="M186 100 l-16 -10 v20z"/>
+          <circle class="w-btn w-select" data-part="select" cx="100" cy="100" r="26"/>
+        </svg>
+      </div>
+      <ul class="control-list">
+        <li data-part="wheel"><b>Wheel</b><span>Choose a tile, scroll lists, set the volume</span></li>
+        <li data-part="select"><b>Select</b><span>Open, play and pause. Hold for 1 s to quit a game.</span></li>
+        <li data-part="left"><b>Left / Right</b><span>Change tile or song. Hold to rewind or fast-forward.</span></li>
+        <li data-part="up"><b>Up</b><span>Back</span></li>
+        <li data-part="down"><b>Down</b><span>Add to a playlist. Hold to lock. Hold and turn the wheel for brightness.</span></li>
+      </ul>
+    </div>
+  </div>
+
+  <figure class="glass wiring">
+    <img src="img/wiring-diagram.svg" alt="Wiring diagram showing every connection with its wire colour" loading="lazy">
+    <figcaption>Every connection, with its wire colour. The parts list and the STL files are in <a href="https://github.com/tanmayJbadhan/ANO-Ipod/tree/main/08_BOM">08_BOM/</a>.</figcaption>
+  </figure>
+</section>
+
+<!-- BUILD -->
+<section id="build" class="section">
+  <div class="section-head">
+    <p class="pixel-label">05 · Build one</p>
+    <h2>Flash it in two steps.</h2>
+    <p>Gather the parts above, wire them up, print the case, then:</p>
+  </div>
+  <div class="build">
+    <ol class="glass build-steps">
+      <li>Install <a href="https://platformio.org/install/ide?install=vscode">PlatformIO</a>. The VS Code extension is the easiest way to get it.</li>
+      <li>Clone the repo, plug the console in with a USB-C <em>data</em> cable, switch it on, and double-click <code>flash.bat</code>.</li>
+    </ol>
+    <div class="term">
+      <div class="term-bar"><i></i><i></i><i></i></div>
+<pre><span class="c"># get the code</span>
+git clone https://github.com/tanmayJbadhan/ANO-Ipod
+cd ANO-Ipod
+
+<span class="c"># build and flash; the port is found automatically</span>
+.\flash.bat
+
+<span class="c"># other options</span>
+.\flash.bat -Monitor     <span class="c"># then show the log</span>
+.\flash.bat -BuildOnly   <span class="c"># only check it compiles</span></pre>
+    </div>
+  </div>
+  <p class="more">Can't connect? Hold <b>BOOT</b>, tap <b>RST</b>, release <b>BOOT</b>, and try again.</p>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <p class="made">Made with love, one jumper wire at a time.</p>
+    <p class="credits">The storybook cards in <em>Raise the Emerald City</em> use W. W. Denslow's 1900 illustrations for <em>The Wonderful Wizard of Oz</em>. Those in <em>Late for Tea</em> use John Tenniel's 1865 illustrations for <em>Alice's Adventures in Wonderland</em>. Both are public domain. The code is released under the GPL-3.0.</p>
+    <a class="btn btn-ghost btn-small" href="https://github.com/tanmayJbadhan/ANO-Ipod">View on GitHub</a>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>
