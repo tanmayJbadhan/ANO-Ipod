@@ -48,7 +48,7 @@ const GAMES = [
   },
 ];
 
-const src = (s) => `img/screen-${s}.png`;
+const src = (s) => `img/screen-${s}.webp`;
 
 // ---- games viewer ----
 const list = document.getElementById("game-list");
