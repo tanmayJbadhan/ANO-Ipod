@@ -47,7 +47,8 @@ struct Mem {
   uint8_t cshadow[64 * 64]; // cloud shadows drifting over the land
   uint8_t strata[64 * 64];
   uint8_t detail[64 * 64];
-  int8_t rel[64 * 64];      // fine relief: the grain lit by the sun, added per pixel at full resolution  // fine grain on near ground, a quarter texel per cell  // rock layers on cliff faces: rows by height, columns by place
+  int8_t rel[64 * 64];
+  uint8_t hmax[64 * 64];    // highest ground in each 8 x 8 block and the blocks round it (whole units, rounded up)      // fine relief: the grain lit by the sun, added per pixel at full resolution  // fine grain on near ground, a quarter texel per cell  // rock layers on cliff faces: rows by height, columns by place
   float heronV[64][3];
 };
 static Mem *s_mem = nullptr;
@@ -853,6 +854,29 @@ static void makeWorld(int which, int tod) {
   };
   down(s_map, N, s_mip1);
   down(s_mip1, N / 2, s_mip2);
+  // The highest ground in each 8 x 8 block (water counts at sea level),
+  // rounded up, then widened by a block each way so it also covers the
+  // texels a sample blends and the coarser maps far off. The march skips any
+  // sample whose ray is already above it there, before reading the map.
+  {
+    uint8_t *hm = s_mem->hmax;
+    for (int by = 0; by < 64; by++)
+      for (int bx = 0; bx < 64; bx++) {
+        int m = SEA;
+        for (int y = by * 8; y < by * 8 + 8; y++)
+          for (int x = bx * 8; x < bx * 8 + 8; x++) m = max(m, heightAt(x, y));
+        hm[by * 64 + bx] = (uint8_t)(m < 255 ? m + 1 : 255);
+      }
+    uint8_t tmp[64];
+    for (int by = 0; by < 64; by++) {
+      for (int bx = 0; bx < 64; bx++) tmp[bx] = max(hm[by * 64 + bx], max(hm[by * 64 + ((bx + 63) & 63)], hm[by * 64 + ((bx + 1) & 63)]));
+      memcpy(hm + by * 64, tmp, 64);
+    }
+    for (int bx = 0; bx < 64; bx++) {
+      for (int by = 0; by < 64; by++) tmp[by] = max(hm[by * 64 + bx], max(hm[((by + 63) & 63) * 64 + bx], hm[((by + 1) & 63) * 64 + bx]));
+      for (int by = 0; by < 64; by++) hm[by * 64 + bx] = tmp[by];
+    }
+  }
 }
 
 // Clouds painted on the sky (a band all round, tiling in azimuth) and the
@@ -1087,7 +1111,8 @@ static const int KF_WATER = 1;
 static void marchCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
-  const uint8_t *csh = s_mem->cshadow;
+  const uint8_t *csh = s_mem->cshadow, *hmax = s_mem->hmax;
+  const float camH256 = c.h * 256;
   int16_t ybuf[FW];
   float hcol[FW];
   for (int i = i0; i < i1; i++) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
@@ -1110,12 +1135,20 @@ static void marchCols(int i0, int i1) {
     const uint8_t db = (uint8_t)(zf * 250) & 0xFE; // even; odd marks water
     const uint8_t zb = (uint8_t)(zf * 255);
     const float camOff = c.h * invz, hk = invz / 256;
+    const float dhRowF = z * 256 / SCALE; // world height per screen row, 1/256 units
     open = 0;
     for (int i = i0; i < i1; i++, px += dpx, py += dpy) {
       int yb = ybuf[i];
       if (yb <= 0) continue;
       open++;
       int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
+      // To show at row yb the ground must stand above the ray there; if
+      // even the highest ground in this block can't, skip the sample.
+      {
+        int need = (int)(camH256 - (yb - hcol[i]) * dhRowF);
+        int blk = ((((jy << lvl) >> 3) & 63) << 6) | (((jx << lvl) >> 3) & 63);
+        if ((int)hmax[blk] << 8 <= need) continue;
+      }
       const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
       uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
       int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
