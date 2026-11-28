@@ -11,6 +11,7 @@ static Arduino_ESP32QSPI *s_bus = nullptr;
 static uint16_t *s_dma[2] = {nullptr, nullptr}; // 8 portrait rows each, panel byte order
 static const int DROWS = 8;
 void setFastBus(Arduino_ESP32QSPI *bus) { s_bus = bus; }
+Arduino_ESP32QSPI *fastBus() { return s_bus; }
 
 // One frame column -> two identical portrait rows, bytes swapped for the bus.
 static inline void fillRows(uint16_t *d, const uint16_t *col, bool flipped) {

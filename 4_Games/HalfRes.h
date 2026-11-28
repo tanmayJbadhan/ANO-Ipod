@@ -18,6 +18,8 @@ void present(Arduino_GFX *panel, bool flipped, const uint16_t *frame);
 // The faster way to the panel: pixels prepared in the panel's byte order in
 // small DMA buffers, each filled while the last one is sent.
 void setFastBus(Arduino_ESP32QSPI *bus);
+// The bus given to setFastBus (or nullptr), for games that send their own way.
+Arduino_ESP32QSPI *fastBus();
 #endif
 // Gives back the send buffer (taken on the first present) - on leaving a game.
 void release();
