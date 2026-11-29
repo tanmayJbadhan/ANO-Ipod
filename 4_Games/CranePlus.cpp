@@ -1109,19 +1109,45 @@ static const int KF_WATER = 1;
 // March rays [i0, i1) into knots (the things in the air are hidden by them
 // too, see visibleAt). Fixed point throughout: positions in 1/256 texel,
 // heights in 1/256 unit.
+// The march's depths are the same every frame: per step, the fog, mist
+// and water tints and the depth byte, made once per world (powf and expf
+// per step per frame cost both cores ~3% of a frame).
+struct StepK { uint8_t fa, wa, zb; uint16_t mz; };
+static const int MAXSTEP = 400;
+static StepK s_stepK[MAXSTEP];
+static float s_stepFog = -1;
+static void makeStepTable() {
+  if (s_stepFog == W->fogDensity) return;
+  s_stepFog = W->fogDensity;
+  float z = 1.4f, dz = 0.42f;
+  for (int st = 0; st < MAXSTEP && z < ZFAR; st++) {
+    const float zf = z / ZFAR;
+    StepK &K = s_stepK[st];
+    K.fa = (uint8_t)(int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
+    K.mz = (uint16_t)(int)(256 * powf(zf, 1.25f));
+    K.wa = (uint8_t)(40 + (int)(150 * zf));
+    K.zb = (uint8_t)(zf * 255);
+    z += dz;
+    dz *= z < 80 ? 1.018f : 1.022f;
+  }
+}
+
+static int s_topH = 255; // the highest ground in the world, whole units (from hmax)
+
 static void marchCols(int i0) {
   const int i1 = FW, di = 2; // every other ray from i0: the two cores share the screen evenly
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
   const uint8_t *csh = s_mem->cshadow, *hmax = s_mem->hmax;
   const float camH256 = c.h * 256;
+  const int topH = s_topH << 8;
   int16_t ybuf[FW];
   float hcol[FW];
   for (int i = i0; i < i1; i += di) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
   const float OFF = 65536.0f;
   float z = 1.4f, dz = 0.42f;
   int open = 1, step = 0;
-  while (z < ZFAR && open > 0) {
+  while (z < ZFAR && open > 0 && step < MAXSTEP) {
     const float invz = SCALE / z, half = z * TANF;
     const float lx0 = c.x + T.fx * z - T.rx * half + OFF, ly0 = c.y + T.fy * z - T.ry * half + OFF;
     const float stx = T.rx * 2 * half / FW, sty = T.ry * 2 * half / FW;
@@ -1130,11 +1156,9 @@ static void marchCols(int i0) {
     const int lm = (N >> lvl) - 1, lsh = 9 - lvl; // row shift: width = 2^lsh
     int32_t px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl)), py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
     const int32_t dpx = (int32_t)(stx * (256 >> lvl)) * di, dpy = (int32_t)(sty * (256 >> lvl)) * di;
-    const float zf = z / ZFAR;
-    const int fa = (int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
-    const int mz = (int)(256 * powf(zf, 1.25f));
-    const int wa = 40 + (int)(150 * zf);
-    const uint8_t zb = (uint8_t)(zf * 255);
+    const StepK &SK = s_stepK[step];
+    const int fa = SK.fa, mz = SK.mz, wa = SK.wa;
+    const uint8_t zb = SK.zb;
     const float camOff = c.h * invz, hk = invz / 256;
     const float dhRowF = z * 256 / SCALE; // world height per screen row, 1/256 units
     open = 0;
@@ -1148,7 +1172,12 @@ static void marchCols(int i0) {
       {
         int need = (int)(camH256 - (yb - hcol[i]) * dhRowF);
         int blk = ((((jy << lvl) >> 3) & 63) << 6) | (((jx << lvl) >> 3) & 63);
-        if ((int)hmax[blk] << 8 <= need) continue;
+        if ((int)hmax[blk] << 8 <= need) {
+          // Above the horizon the ground needed only rises with distance:
+          // past the highest in the world, the ray is done.
+          if (need > topH && yb < hcol[i]) ybuf[i] = 0;
+          continue;
+        }
       }
       const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
       uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
@@ -1282,6 +1311,12 @@ static void drawTerrain() {
   T.ripAmp = (int)(W->ripple * 16);
   T.co = (int)(s_t * 5); T.co2 = (int)(s_t * 2.2f);
   T.foamPh = (int)(s_t * 14);
+  makeStepTable();
+  {
+    int m = 0;
+    for (int b = 0; b < 64 * 64; b++) m = s_mem->hmax[b] > m ? s_mem->hmax[b] : m;
+    s_topH = m;
+  }
   parallel(marchJob, FW);
 }
 
