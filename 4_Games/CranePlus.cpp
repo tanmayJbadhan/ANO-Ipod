@@ -1290,10 +1290,9 @@ IRAM_ATTR static void marchCols(int i0) {
 // odd one merges its two neighbours step by step, keeping a knot only where
 // it shows above everything nearer. Each stretch of water is marked with
 // its top. Made as the column is drawn, in fast memory, and never stored.
-IRAM_ATTR static int makeCol(int X, Knot *out, Knot *tmp) {
+IRAM_ATTR static int makeCol(int X, Knot *out, RKnot *rt) {
   const int i = X >> 1;
   const RKnot *A = s_ray + i * MAXK, *src = A;
-  RKnot *rt = (RKnot *)tmp; // (the merge's scratch: it fits in the column's)
   const int na = s_rayN[i];
   int m = na;
   if ((X & 1) && i + 1 < FW) {
@@ -1488,7 +1487,8 @@ static uint16_t *s_port[SLOTS] = {}; // bands in the panel's order: BW rows of S
 static int s_nextBand = 0;
 static volatile int s_sentBands = 0; // bands wholly out (the last one sent may still be going)
 static volatile uint8_t s_ready[BANDS];
-static Knot s_cbuf[2][MAXK], s_ctmp[2][MAXK * 2]; // a column being made, per core
+static Knot s_cbuf[2][MAXK];        // a column being made, per core
+static RKnot s_ctmp[2][MAXK * 2];   // and the merge's scratch
 static int s_sendNext = 0;                        // the next band to send
 static int s_pumpCore = -1;                       // the core that sends (it checks between columns)
 static bool trySend();
@@ -1635,6 +1635,9 @@ IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p)
     if (rEnd > SH) rEnd = SH;
     if (rEnd > r) {
       if (k < 0) skyRun(p, X, r, rEnd);
+      else if (rEnd - r <= 2) { // dense ground: a row or two between knots, evaluated directly
+        for (int rr = r; rr < rEnd; rr++) p[rr - r] = landAt(C, k, n, rr * 16 + 8, X, rr, col);
+      }
       else fillSpan(C, k, n, X, r, rEnd, p, col);
       p += rEnd - r;
       r = rEnd;
