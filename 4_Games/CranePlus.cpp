@@ -1160,7 +1160,7 @@ static MarchFrame s_mf;
 // A visible sample becomes a knot: its colour (bilinear from the four
 // texels, cloud shadow, water tint, ripples, foam and glints, mist, fog),
 // its place and distance.
-static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
+IRAM_ATTR static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
   const TerrainFrame &T = s_tf;
   const StepK &SK = s_stepK[st];
   const bool water = hf < (SEA << 8);
@@ -1206,7 +1206,7 @@ static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, int hf, in
 // Returns how many rays are still open.
 struct StepArgs { int32_t px, py, dpx, dpy; float dh, camOff, hk, camH256; int st, i0; int16_t *ybuf; const float *hcol; };
 template <int L>
-static NOINL int marchStep(const StepArgs &A) {
+IRAM_ATTR static NOINL int marchStep(const StepArgs &A) {
   const uint32_t *map = L == 2 ? s_mip2 : L == 1 ? s_mip1 : s_map;
   const int lm = (N >> L) - 1, lsh = 9 - L;
   const uint8_t *hmax = s_mem->hmax;
@@ -1287,7 +1287,7 @@ static void marchCols(int i0) {
 // odd one merges its two neighbours step by step, keeping a knot only where
 // it shows above everything nearer. Each stretch of water is marked with
 // its top. Made as the column is drawn, in fast memory, and never stored.
-static int makeCol(int X, Knot *out, Knot *tmp) {
+IRAM_ATTR static int makeCol(int X, Knot *out, Knot *tmp) {
   int i = X >> 1, m = 0;
   const Knot *A = s_ray + i * MAXK;
   int na = s_rayN[i];
@@ -1506,7 +1506,7 @@ static inline int coreNo() {
 // The loops below are each their own small function (see NOINL).
 
 // Sky rows [r, rEnd) of column X, one value for each pair of rows.
-static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
+IRAM_ATTR static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
   const int dx = X - s_sunXi;
   if (dx > -89 && dx < 89) { // the sun's (or moon's) columns: the full sum
     for (; r < rEnd; r += 2) {
@@ -1544,7 +1544,7 @@ static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
 // form) as t (16.16) climbs by dt a row; near ground gets the relief, read
 // at the world place uv - u and v (1/16 units, 8.8 fixed, only their low
 // bits matter) packed in one word, stepping by uvS.
-static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t ca, uint32_t cb, uint32_t uv, uint32_t uvS, int amp) {
+IRAM_ATTR static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t ca, uint32_t cb, uint32_t uv, uint32_t uvS, int amp) {
   if (!amp) {
     for (; n > 0; n--, t += dt) {
       uint32_t w = (uint32_t)t >> 11;
@@ -1568,7 +1568,7 @@ static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t ca, uint32
 // read at the mirror row above the water's top. The mirror row climbs as
 // the rows go down; a cursor follows it up the knots. The waver is
 // vertical here (the row read moves a little).
-static NOINL void waterRun(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, int t, int dt) {
+IRAM_ATTR static NOINL void waterRun(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, int t, int dt) {
   const Knot &a = C[k];
   const Knot &b = k + 1 < n ? C[k + 1] : a;
   int m16 = 2 * a.wt - (r * 16 + 8);
@@ -1621,7 +1621,7 @@ static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd,
 }
 
 // A whole screen column, top to bottom, along p.
-static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
+IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
   int k = -1, r = 0;
   while (r < SH) {
     int edge = k + 1 < n ? C[k + 1].y : 32767; // where the next knot's span begins
@@ -1663,7 +1663,7 @@ static inline uint16_t *bandPx(uint16_t *buf, int k, bool fl, int X, int y) {
   return buf + j * SH + (fl ? SH - 1 - y : y);
 }
 
-static void composeBand(uint16_t *buf, int k, bool fl) {
+IRAM_ATTR static void composeBand(uint16_t *buf, int k, bool fl) {
   if (s_loadingBg) {
     uint16_t g[SH];
     for (int r = 0; r < SH; r++) { float y = r * 0.5f; g[r] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f); }
@@ -1761,7 +1761,7 @@ static inline void pSpan(const PBand &B, int y, int x0, int x1, uint16_t c, uint
   }
 }
 // A convex polygon, hard-edged, up to 16 points.
-static NOINL void pPoly(const PBand &B, const float *xy, int n, uint16_t c, uint8_t a) {
+IRAM_ATTR static NOINL void pPoly(const PBand &B, const float *xy, int n, uint16_t c, uint8_t a) {
   float ymin = xy[1], ymax = xy[1];
   for (int i = 1; i < n; i++) {
     float y = xy[i * 2 + 1];
@@ -1816,7 +1816,7 @@ static void pLine(const PBand &B, float x0, float y0, float x1, float y1, float 
   pPoly(B, q, 4, c, a);
 }
 // An axis-aligned ellipse, centre and radii in half-resolution panel units.
-static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float ry, uint16_t c, uint8_t a) {
+IRAM_ATTR static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float ry, uint16_t c, uint8_t a) {
   cx *= 2; cy *= 2; rx *= 2; ry *= 2;
   if (cy + ry < B.top || cy - ry >= B.top + BW) return;
   if (rx < 0.3f || ry < 0.3f) {
@@ -1841,7 +1841,7 @@ static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float r
 // The recorded picture, at full resolution with hard edges (at full
 // resolution they are already fine, and smoothing every shape in every
 // band cost about a fifth of the frame).
-static void replayBand(uint16_t *buf, int k, bool fl) {
+IRAM_ATTR static void replayBand(uint16_t *buf, int k, bool fl) {
   Raster::target(buf, SH, BW, k * BW);
   Raster::setScale(2);
   Raster::smooth(false);
@@ -3083,6 +3083,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
 #ifndef PC_SIM
   s_bus = dma ? HalfRes::fastBus() : nullptr;
   Serial.printf("Crane+: send path %s\n", s_bus ? "DMA" : "copying");
+
 #endif
   s_map = (uint32_t *)slowAlloc((size_t)N * N * 4);
   s_clouds = (uint8_t *)anyAlloc(CW * CH);
@@ -3124,7 +3125,13 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_auto = false;
   setMode(Mode::Title);
   s_exit = false;
-  RunAudio::start();
+  bool audioOk = RunAudio::start();
+#ifndef PC_SIM
+  Serial.printf("Crane+: audio %s; internal free %u, largest %u", audioOk ? "on" : "FAILED", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  Serial.println();
+#endif
+  (void)audioOk;
   RunAudio::Params quiet;
   quiet.paused = true; // effects only
   RunAudio::set(quiet);
