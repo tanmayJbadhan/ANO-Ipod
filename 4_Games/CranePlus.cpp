@@ -1105,9 +1105,14 @@ static inline uint16_t mix565(uint16_t a, uint16_t b, int t) { return unspread(l
 // A knot: y in 1/16 full-resolution rows; u, v the world place in 1/16
 // units (wrapping); z the distance, 0-255 over the draw distance; wt the
 // top of the stretch of water it belongs to (for the reflections).
-struct alignas(4) Knot { int16_t y, wt; uint16_t c, u, v; uint8_t z, fl; uint16_t step, pad; }; // 16 bytes: copied as four words
+struct alignas(4) Knot { int16_t y, wt; uint16_t c, u, v; uint8_t z, fl; uint16_t step, pad; }; // a column's, in fast memory: 16 bytes, copied as four words (u, v: low 8 bits, see RKnot)
 static const int MAXK = 96;
-static Knot *s_ray = nullptr; // per ray, nearest first
+// A ray's knot as the march leaves it (in PSRAM, so small: 8 bytes, the
+// columns' knots are made from these in fast memory): z's low bit marks
+// water; u, v keep only the low 8 bits of the world place (1/16 units),
+// all the relief reads; st the march step.
+struct alignas(4) RKnot { int16_t y; uint16_t c; uint8_t u, v, z, st; };
+static RKnot *s_ray = nullptr; // per ray, nearest first
 static uint8_t *s_rayN = nullptr;
 static const int KF_WATER = 1;
 
@@ -1160,7 +1165,7 @@ static MarchFrame s_mf;
 // A visible sample becomes a knot: its colour (bilinear from the four
 // texels, cloud shadow, water tint, ripples, foam and glints, mist, fog),
 // its place and distance.
-IRAM_ATTR static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
+IRAM_ATTR static NOINL void shadeKnot(RKnot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
   const TerrainFrame &T = s_tf;
   const StepK &SK = s_stepK[st];
   const bool water = hf < (SEA << 8);
@@ -1192,13 +1197,11 @@ IRAM_ATTR static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, 
   B = B < 0 ? 0 : B > 31 ? 31 : B;
   float y16 = topF * 32;
   K.y = (int16_t)(y16 < -30000 ? -30000 : y16);
-  K.wt = 0;
   K.c = (uint16_t)((R << 11) | (G << 5) | B);
-  K.u = (uint16_t)(ku >> 4);
-  K.v = (uint16_t)(kv >> 4);
-  K.z = SK.zb;
-  K.fl = water ? KF_WATER : 0;
-  K.step = (uint16_t)st;
+  K.u = (uint8_t)(ku >> 4);
+  K.v = (uint8_t)(kv >> 4);
+  K.z = (uint8_t)((SK.zb & 0xFE) | (water ? 1 : 0));
+  K.st = (uint8_t)st;
 }
 
 // One depth step of the march for every other ray from A.i0, reading map
@@ -1289,44 +1292,50 @@ IRAM_ATTR static void marchCols(int i0) {
 // its top. Made as the column is drawn, in fast memory, and never stored.
 IRAM_ATTR static int makeCol(int X, Knot *out, Knot *tmp) {
   const int i = X >> 1;
-  const Knot *A = s_ray + i * MAXK, *src = A;
+  const RKnot *A = s_ray + i * MAXK, *src = A;
+  RKnot *rt = (RKnot *)tmp; // (the merge's scratch: it fits in the column's)
   const int na = s_rayN[i];
   int m = na;
   if ((X & 1) && i + 1 < FW) {
     // Midway between ray i and ray i + 1, step by step, nearest first,
     // keeping a knot only above everything nearer.
-    const Knot *B = A + MAXK;
+    const RKnot *B = A + MAXK;
     const int nb = s_rayN[i + 1];
     int ia = 0, ib = 0, n = 0, ybuf = 32767;
     while (ia < na || ib < nb) {
-      Knot q;
-      if (ib >= nb || (ia < na && A[ia].step < B[ib].step)) q = A[ia++];
-      else if (ia >= na || B[ib].step < A[ia].step) q = B[ib++];
+      RKnot q;
+      if (ib >= nb || (ia < na && A[ia].st < B[ib].st)) q = A[ia++];
+      else if (ia >= na || B[ib].st < A[ia].st) q = B[ib++];
       else {
-        const Knot a = A[ia++], b = B[ib++];
+        const RKnot a = A[ia++], b = B[ib++];
         q.y = (int16_t)((a.y + b.y) >> 1);
         q.c = (uint16_t)(((a.c & 0xF7DE) >> 1) + ((b.c & 0xF7DE) >> 1));
-        q.u = (uint16_t)(a.u + ((int16_t)(b.u - a.u) >> 1));
-        q.v = (uint16_t)(a.v + ((int16_t)(b.v - a.v) >> 1));
-        q.z = (uint8_t)((a.z + b.z) >> 1);
-        q.fl = a.fl & b.fl;
-        q.step = a.step;
+        q.u = (uint8_t)(a.u + ((int8_t)(b.u - a.u) >> 1));
+        q.v = (uint8_t)(a.v + ((int8_t)(b.v - a.v) >> 1));
+        q.z = (uint8_t)((((a.z & 0xFE) + (b.z & 0xFE)) >> 1 & 0xFE) | (a.z & b.z & 1));
+        q.st = a.st;
       }
-      if (q.y < ybuf) { ybuf = q.y; tmp[n++] = q; }
+      if (q.y < ybuf) { ybuf = q.y; rt[n++] = q; }
     }
-    src = tmp;
+    src = rt;
     m = n > MAXK ? MAXK : n;
   }
   // Farthest first; each stretch of water marked with its top.
   int16_t wt = 0;
   bool wasWater = false;
   for (int k = 0; k < m; k++) {
-    Knot q = src[m - 1 - k];
-    const bool w = q.fl & KF_WATER;
+    const RKnot q = src[m - 1 - k];
+    const bool w = q.z & 1;
     if (w && !wasWater) wt = q.y;
-    q.wt = w ? wt : 0;
+    Knot &o = out[k];
+    o.y = q.y;
+    o.wt = w ? wt : 0;
+    o.c = q.c;
+    o.u = q.u;
+    o.v = q.v;
+    o.z = q.z & 0xFE;
+    o.fl = w ? KF_WATER : 0;
     wasWater = w;
-    out[k] = q;
   }
   return m;
 }
@@ -1455,7 +1464,7 @@ static inline uint16_t landAt(const Knot *C, int k, int n, int y16, int X, int r
   t = t < 0 ? 0 : t > 256 ? 256 : t;
   uint16_t c = unspread(lerpSpread(spread(a.c), spread(b.c), t >> 3));
   if (a.fl & KF_WATER) return mix565(c, mirrorAt(col, X, a.wt, r), s_rowA[r]);
-  int u = a.u + (((int16_t)(b.u - a.u) * t) >> 8), v = a.v + (((int16_t)(b.v - a.v) * t) >> 8);
+  int u = a.u + (((int8_t)(b.u - a.u) * t) >> 8), v = a.v + (((int8_t)(b.v - a.v) * t) >> 8);
   int z = a.z + (((b.z - a.z) * t) >> 8);
   return relief(c, u, v, z);
 }
@@ -1607,7 +1616,7 @@ static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd,
   int amp = zt < DETZ ? ((DETZ - zt) << 8) / DETZ : 0; // relief strength for the span, /256
   uint32_t uv = 0, uvS = 0;
   if (amp) {
-    int du = (int16_t)(b.u - a.u), dv = (int16_t)(b.v - a.v);
+    int du = (int8_t)(b.u - a.u), dv = (int8_t)(b.v - a.v);
     uint32_t U = (uint32_t)(a.u * 256 + du * (t >> 8)), V = (uint32_t)(a.v * 256 + dv * (t >> 8));
     uint32_t uS = (uint32_t)(((int64_t)du * dt) >> 8), vS = (uint32_t)(((int64_t)dv * dt) >> 8);
     uv = (U << 16) + (V & 0xFFFF);
@@ -2075,14 +2084,14 @@ static inline uint8_t depthByte(float z) { return (uint8_t)clampf(z / ZFAR * 250
 static inline bool visibleAt(float sx, float sy, float zc) {
   int ix = (int)sx, iy = (int)sy;
   if (ix < 0 || iy < 0 || ix >= FW || iy >= FH) return true;
-  const Knot *R = s_ray + ix * MAXK;
+  const RKnot *R = s_ray + ix * MAXK;
   int lo = 0, hi = s_rayN[ix], lim = (iy + 1) * 32;
   while (lo < hi) {
     int m = (lo + hi) >> 1;
     if (R[m].y < lim) hi = m; else lo = m + 1;
   }
   if (lo >= s_rayN[ix]) return true;
-  return depthByte(zc) < ((R[lo].z * 250 / 255) & 0xFE);
+  return depthByte(zc) < (((R[lo].z & 0xFE) * 250 / 255) & 0xFE);
 }
 static float hazeOf(float zc) { return 1 - expf(-W->fogDensity * zc / ZFAR); }
 
@@ -3139,7 +3148,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_clouds = (uint8_t *)anyAlloc(CW * CH);
   s_mip1 = (uint32_t *)slowAlloc((size_t)N * N);
   s_mip2 = (uint32_t *)slowAlloc((size_t)N * N / 4);
-  s_ray = (Knot *)slowAlloc(sizeof(Knot) * FW * MAXK);
+  s_ray = (RKnot *)slowAlloc(sizeof(RKnot) * FW * MAXK);
   s_rayN = (uint8_t *)anyAlloc(FW);
   s_ops = (Op *)slowAlloc(sizeof(Op) * MAXOPS);
   s_fpool = (float *)slowAlloc(sizeof(float) * MAXF);
