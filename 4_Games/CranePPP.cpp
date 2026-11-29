@@ -1287,7 +1287,7 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
         if (top < 0) top = 0;
         wx = jx << lvl; wy = jy << lvl; // level-0 texel, for ripples and glints
         // Cloud shadows drift over land and water alike.
-        int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
+        int cshd = lvl == 2 ? 0 : csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)]; // (lost in the haze far off)
         if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
         if (detAmt && !water) {
           int k = 256 + (((int)detail[((py >> 6) & 63) * 64 + ((px >> 6) & 63)] - 128) * detAmt >> 7);
@@ -2732,15 +2732,18 @@ static void glyphStrip(uint16_t *buf, int r0, int lx, int ly, unsigned char ch, 
 static inline uint16_t blend32(uint32_t d, uint32_t c, uint32_t t) { // t: 0..32
   return unsp((sp565(d) * (32 - t) + sp565(c) * t) >> 5);
 }
+// floor and ceil without the library call (exact for the values met here).
+static inline int ifloorF(float x) { int i = (int)x; return i - (x < (float)i); }
+static inline int iceilF(float x) { int i = (int)x; return i + (x > (float)i); }
 static void IRAM_ATTR rampRow(uint16_t *p, float l0, float l1, float q0, float q1, uint16_t c, float a) {
   if (l1 - l0 < 1) { float m = (l0 + l1) * 0.5f; l0 = m - 0.5f; l1 = m + 0.5f; }
   if (q1 - q0 < 1) { float m = (q0 + q1) * 0.5f; q0 = m - 0.5f; q1 = m + 0.5f; }
   if (q1 < -1 || l0 > SH + 1) return;
-  int x0 = (int)floorf(l0), x1 = (int)ceilf(q1);
+  int x0 = ifloorF(l0), x1 = iceilF(q1);
   if (x0 < 0) x0 = 0;
   if (x1 > SH) x1 = SH;
   if (x1 <= x0) return;
-  int m0 = (int)ceilf(l1 - 0.5f), m1 = (int)floorf(q0 - 0.5f) + 1;
+  int m0 = iceilF(l1 - 0.5f), m1 = ifloorF(q0 - 0.5f) + 1;
   if (m1 <= m0) m0 = m1 = x1;
   if (m0 < x0) m0 = x0;
   if (m0 > x1) m0 = x1;
@@ -2764,7 +2767,7 @@ static void IRAM_ATTR rampRow(uint16_t *p, float l0, float l1, float q0, float q
 static void IRAM_ATTR aaPolyStrip(uint16_t *buf, int r0, const float *xy, int n, uint16_t c) {
   float ymin = xy[1], ymax = xy[1];
   for (int i = 1; i < n; i++) { float y = xy[i * 2 + 1]; if (y < ymin) ymin = y; if (y > ymax) ymax = y; }
-  int ra = (int)floorf(ymin), rb = (int)floorf(ymax);
+  int ra = ifloorF(ymin), rb = ifloorF(ymax);
   if (ra < r0) ra = r0;
   if (rb > r0 + STRIP_H - 1) rb = r0 + STRIP_H - 1;
   if (ra > rb) return;
@@ -3617,6 +3620,7 @@ void benchAutopilot() {
   s_benchDet = true;
   s_benchN = 0;
   s_rng = 0x2545F491u;
+  s_t = 0; s_clock = 0; s_frameNo = 0; // the clock too: clouds, ripples and glints follow it
   newFlight();
   setMode(Mode::Play);
 }
