@@ -2489,7 +2489,7 @@ static inline uint32_t avg565(uint32_t a, uint32_t b) { return (a & b) + (((a ^ 
 // goes out through one window, each strip queued as soon as the last is
 // out. Everything stays in fast memory; no full-size picture is kept.
 
-static const int STRIP_H = 12, STRIPS = SW / STRIP_H, SLOTS = 4;
+static const int STRIP_H = 8, STRIPS = SW / STRIP_H, SLOTS = 4;
 static uint16_t *s_port[SLOTS] = {}; // strips, in the panel's order (and byte order, for DMA)
 static int s_nextStrip = 0;
 static volatile int s_sentStrips = 0; // strips wholly out: their slots are free

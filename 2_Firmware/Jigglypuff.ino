@@ -65,6 +65,7 @@
 #include "HalfRes.h"
 #include "Crane.h"
 #include "CranePP.h"
+#include "CranePPP.h"
 #include "Gaslight/Gaslight.h"
 #include "WifiConfig.h"
 
@@ -101,7 +102,7 @@ int gamesSel = 0;          // focused tile in Games
 bool gameFailed = false;   // the last game didn't have the memory to start
 
 // The game running inside the Games screen, if any.
-enum class Game : uint8_t { None, Run, Cypress, Tea, Oz, Cat, Thread, Lamp, Fly, Case, FlyPP };
+enum class Game : uint8_t { None, Run, Cypress, Tea, Oz, Cat, Thread, Lamp, Fly, Case, FlyPP, FlyPPP };
 Game game = Game::None;
 bool musicActive = false;  // the user wants music playing (drives auto-advance)
 bool needsRedraw = true;
@@ -419,7 +420,7 @@ void drawNowPlaying() {
 // Games menu: one tile per game.
 // Games menu: a row of tiles, three on screen, scrolling to keep the
 // focused one in view.
-static const int GAMES = 10, GAMES_SHOWN = 3;
+static const int GAMES = 11, GAMES_SHOWN = 3;
 static const int16_t GTILE_Y = 54, GTILE_W = 132, GTILE_H = 188, GTILE_GAP = 10;
 int gamesFirst() { return constrain(gamesSel - 1, 0, GAMES - GAMES_SHOWN); }
 int16_t gameSlotX(int slot) { return (int16_t)((SCREEN_W - (GAMES_SHOWN * GTILE_W + (GAMES_SHOWN - 1) * GTILE_GAP)) / 2 + slot * (GTILE_W + GTILE_GAP)); }
@@ -542,9 +543,9 @@ int splitLine(const char *s, char *a, char *b) {
 void drawGames() {
   Glass::background();
   drawStatusBar("< Home");
-  static const char *names[GAMES] = {"Lullaby Run", "Cypress Night", "Late for Tea", "Emerald City", "Cat Nap", "Ariadne", "Lamplighter", "White Heron", "Gaslight & Griffins", "White Heron++"};
-  static const char *subs[GAMES] = {"City night racer", "Owls in the garden", "Wonderland dash", "Build Oz", "Don't wake them", "The labyrinth", "Light the stars", "Fly the islands", "A detective RPG", "Sharp heron, water"};
-  const uint16_t tints[GAMES] = {C_BLUE, C_GREEN, C_PINK, Glass::rgb(40, 190, 120), Glass::rgb(190, 110, 230), Glass::rgb(220, 70, 50), Glass::rgb(90, 90, 220), Glass::rgb(230, 120, 90), Glass::rgb(200, 150, 60), Glass::rgb(240, 150, 110)};
+  static const char *names[GAMES] = {"Lullaby Run", "Cypress Night", "Late for Tea", "Emerald City", "Cat Nap", "Ariadne", "Lamplighter", "White Heron", "Gaslight & Griffins", "White Heron++", "White Heron+++"};
+  static const char *subs[GAMES] = {"City night racer", "Owls in the garden", "Wonderland dash", "Build Oz", "Don't wake them", "The labyrinth", "Light the stars", "Fly the islands", "A detective RPG", "Sharp heron, water", "++, two cores at once"};
+  const uint16_t tints[GAMES] = {C_BLUE, C_GREEN, C_PINK, Glass::rgb(40, 190, 120), Glass::rgb(190, 110, 230), Glass::rgb(220, 70, 50), Glass::rgb(90, 90, 220), Glass::rgb(230, 120, 90), Glass::rgb(200, 150, 60), Glass::rgb(240, 150, 110), Glass::rgb(250, 120, 140)};
   int first = gamesFirst();
   for (int slot = 0; slot < GAMES_SHOWN; slot++) {
     int i = first + slot;
@@ -562,7 +563,7 @@ void drawGames() {
     else if (i == 4) iconCat(cx, iy, C_TEXT, cut);
     else if (i == 5) iconLabyrinth(cx, iy, C_TEXT, cut);
     else if (i == 6) iconOrbit(cx, iy, C_TEXT, cut);
-    else if (i == 7 || i == 9) iconOrigami(cx, iy, C_TEXT, cut);
+    else if (i == 7 || i == 9 || i == 10) iconOrigami(cx, iy, C_TEXT, cut);
     else iconMagnifier(cx, iy, C_TEXT, cut);
     // Name and tagline, both in the big type, each split over two lines
     // when it won't fit on one; stacked up from the tile's foot.
@@ -664,7 +665,7 @@ bool musicWantsPower() {
   return (musicActive && !MusicPlayer::isPaused()) || LullabyRun::wantsAudioPower() ||
          CypressNight::wantsAudioPower() || LateForTea::wantsAudioPower() || EmeraldCity::wantsAudioPower() ||
          CatNap::wantsAudioPower() || Ariadne::wantsAudioPower() || Lamplighter::wantsAudioPower() ||
-         Crane::wantsAudioPower() || Gaslight::wantsAudioPower() || CranePP::wantsAudioPower();
+         Crane::wantsAudioPower() || Gaslight::wantsAudioPower() || CranePP::wantsAudioPower() || CranePPP::wantsAudioPower();
 }
 
 // --- whichever game is running ------------------------------------------------
@@ -674,7 +675,7 @@ bool gameActive() {
   return (game == Game::Run && LullabyRun::active()) || (game == Game::Cypress && CypressNight::active()) ||
          (game == Game::Tea && LateForTea::active()) || (game == Game::Oz && EmeraldCity::active()) ||
          (game == Game::Cat && CatNap::active()) || (game == Game::Thread && Ariadne::active()) ||
-         (game == Game::Lamp && Lamplighter::active()) || (game == Game::Fly && Crane::active()) || (game == Game::FlyPP && CranePP::active()) ||
+         (game == Game::Lamp && Lamplighter::active()) || (game == Game::Fly && Crane::active()) || (game == Game::FlyPP && CranePP::active()) || (game == Game::FlyPPP && CranePPP::active()) ||
          (game == Game::Case && Gaslight::active());
 }
 
@@ -688,6 +689,7 @@ void gameExit() {
   else if (game == Game::Lamp) Lamplighter::exit();
   else if (game == Game::Fly) Crane::exit();
   else if (game == Game::FlyPP) CranePP::exit();
+  else if (game == Game::FlyPPP) CranePPP::exit();
   else if (game == Game::Case) Gaslight::exit();
   HalfRes::release();
   game = Game::None;
@@ -703,6 +705,7 @@ void gameKey(const InputEvent &ev) {
   else if (game == Game::Lamp) Lamplighter::key(ev);
   else if (game == Game::Fly) Crane::key(ev);
   else if (game == Game::FlyPP) CranePP::key(ev);
+  else if (game == Game::FlyPPP) CranePPP::key(ev);
   else if (game == Game::Case) Gaslight::key(ev);
 }
 
@@ -716,6 +719,7 @@ void gameFrame(int32_t wheel) {
   else if (game == Game::Lamp) Lamplighter::frame(input, touch, wheel);
   else if (game == Game::Fly) Crane::frame(input, touch, wheel);
   else if (game == Game::FlyPP) CranePP::frame(input, touch, wheel);
+  else if (game == Game::FlyPPP) CranePPP::frame(input, touch, wheel);
   else if (game == Game::Case) Gaslight::frame(input, touch, wheel);
 }
 
@@ -729,6 +733,7 @@ void gamePause() {
   else if (game == Game::Lamp) Lamplighter::pause();
   else if (game == Game::Fly) Crane::pause();
   else if (game == Game::FlyPP) CranePP::pause();
+  else if (game == Game::FlyPPP) CranePPP::pause();
   else if (game == Game::Case) Gaslight::pause();
 }
 
@@ -736,7 +741,7 @@ bool gameWantsExit() {
   return (game == Game::Run && LullabyRun::wantsExit()) || (game == Game::Cypress && CypressNight::wantsExit()) ||
          (game == Game::Tea && LateForTea::wantsExit()) || (game == Game::Oz && EmeraldCity::wantsExit()) ||
          (game == Game::Cat && CatNap::wantsExit()) || (game == Game::Thread && Ariadne::wantsExit()) ||
-         (game == Game::Lamp && Lamplighter::wantsExit()) || (game == Game::Fly && Crane::wantsExit()) || (game == Game::FlyPP && CranePP::wantsExit()) ||
+         (game == Game::Lamp && Lamplighter::wantsExit()) || (game == Game::Fly && Crane::wantsExit()) || (game == Game::FlyPP && CranePP::wantsExit()) || (game == Game::FlyPPP && CranePPP::wantsExit()) ||
          (game == Game::Case && Gaslight::wantsExit());
 }
 
@@ -823,10 +828,10 @@ void launchGame(int i) {
           : i == 1 ? CypressNight::enter(gfx, panel)
           : i == 2 ? LateForTea::enter(gfx, panel)
           : i == 3 ? EmeraldCity::enter(gfx, panel)
-          : i == 4 ? CatNap::enter(gfx, panel) : i == 5 ? Ariadne::enter(gfx, panel) : i == 6 ? Lamplighter::enter(gfx, panel) : i == 7 ? Crane::enter(gfx, panel) : i == 8 ? Gaslight::enter(gfx, panel) : CranePP::enter(gfx, panel);
+          : i == 4 ? CatNap::enter(gfx, panel) : i == 5 ? Ariadne::enter(gfx, panel) : i == 6 ? Lamplighter::enter(gfx, panel) : i == 7 ? Crane::enter(gfx, panel) : i == 8 ? Gaslight::enter(gfx, panel) : i == 9 ? CranePP::enter(gfx, panel) : CranePPP::enter(gfx, panel);
   gameFailed = !ok;
   if (ok) {
-    game = i == 0 ? Game::Run : i == 1 ? Game::Cypress : i == 2 ? Game::Tea : i == 3 ? Game::Oz : i == 4 ? Game::Cat : i == 5 ? Game::Thread : i == 6 ? Game::Lamp : i == 7 ? Game::Fly : i == 8 ? Game::Case : Game::FlyPP;
+    game = i == 0 ? Game::Run : i == 1 ? Game::Cypress : i == 2 ? Game::Tea : i == 3 ? Game::Oz : i == 4 ? Game::Cat : i == 5 ? Game::Thread : i == 6 ? Game::Lamp : i == 7 ? Game::Fly : i == 8 ? Game::Case : i == 9 ? Game::FlyPP : Game::FlyPPP;
     Pcm5122::setMute(false); // a paused track leaves the DAC muted
     powerAudioNow();
   }
@@ -1395,6 +1400,8 @@ void serialCommands() {
     Crane::benchAutopilot();
   } else if (c == 'Z' && game == Game::FlyPP) {
     CranePP::benchAutopilot();
+  } else if (c == 'Z' && game == Game::FlyPPP) {
+    CranePPP::benchAutopilot();
   } else if (c == 'Z' && game == Game::Lamp) {
     Lamplighter::benchAutopilot();
   } else if (c == 'E' && game == Game::Lamp) {
