@@ -1105,7 +1105,7 @@ static inline uint16_t mix565(uint16_t a, uint16_t b, int t) { return unspread(l
 // A knot: y in 1/16 full-resolution rows; u, v the world place in 1/16
 // units (wrapping); z the distance, 0-255 over the draw distance; wt the
 // top of the stretch of water it belongs to (for the reflections).
-struct Knot { int16_t y, wt; uint16_t c, u, v; uint8_t z, fl; uint16_t step; };
+struct alignas(4) Knot { int16_t y, wt; uint16_t c, u, v; uint8_t z, fl; uint16_t step, pad; }; // 16 bytes: copied as four words
 static const int MAXK = 96;
 static Knot *s_ray = nullptr; // per ray, nearest first
 static uint8_t *s_rayN = nullptr;
@@ -1288,24 +1288,23 @@ static void marchCols(int i0) {
 // it shows above everything nearer. Each stretch of water is marked with
 // its top. Made as the column is drawn, in fast memory, and never stored.
 IRAM_ATTR static int makeCol(int X, Knot *out, Knot *tmp) {
-  int i = X >> 1, m = 0;
-  const Knot *A = s_ray + i * MAXK;
-  int na = s_rayN[i];
-  if (!(X & 1) || i + 1 >= FW) {
-    m = na;
-    for (int k = 0; k < m; k++) out[k] = A[m - 1 - k];
-  } else {
-    // Midway between ray i and ray i + 1, step by step.
-    const Knot *B = s_ray + (i + 1) * MAXK;
-    int nb = s_rayN[i + 1], ia = 0, ib = 0, n = 0;
+  const int i = X >> 1;
+  const Knot *A = s_ray + i * MAXK, *src = A;
+  const int na = s_rayN[i];
+  int m = na;
+  if ((X & 1) && i + 1 < FW) {
+    // Midway between ray i and ray i + 1, step by step, nearest first,
+    // keeping a knot only above everything nearer.
+    const Knot *B = A + MAXK;
+    const int nb = s_rayN[i + 1];
+    int ia = 0, ib = 0, n = 0, ybuf = 32767;
     while (ia < na || ib < nb) {
-      if (ib >= nb || (ia < na && A[ia].step < B[ib].step)) tmp[n++] = A[ia++];
-      else if (ia >= na || B[ib].step < A[ia].step) tmp[n++] = B[ib++];
+      Knot q;
+      if (ib >= nb || (ia < na && A[ia].step < B[ib].step)) q = A[ia++];
+      else if (ia >= na || B[ib].step < A[ia].step) q = B[ib++];
       else {
-        const Knot &a = A[ia++], &b = B[ib++];
-        Knot &q = tmp[n++];
+        const Knot a = A[ia++], b = B[ib++];
         q.y = (int16_t)((a.y + b.y) >> 1);
-        q.wt = 0;
         q.c = (uint16_t)(((a.c & 0xF7DE) >> 1) + ((b.c & 0xF7DE) >> 1));
         q.u = (uint16_t)(a.u + ((int16_t)(b.u - a.u) >> 1));
         q.v = (uint16_t)(a.v + ((int16_t)(b.v - a.v) >> 1));
@@ -1313,21 +1312,21 @@ IRAM_ATTR static int makeCol(int X, Knot *out, Knot *tmp) {
         q.fl = a.fl & b.fl;
         q.step = a.step;
       }
+      if (q.y < ybuf) { ybuf = q.y; tmp[n++] = q; }
     }
-    // Nearest first: keep a knot only above everything nearer.
-    int ybuf = 32767;
-    for (int k = 0; k < n; k++)
-      if (tmp[k].y < ybuf) { ybuf = tmp[k].y; tmp[m++] = tmp[k]; }
-    if (m > MAXK) m = MAXK;
-    for (int k = 0; k < m; k++) out[k] = tmp[m - 1 - k];
+    src = tmp;
+    m = n > MAXK ? MAXK : n;
   }
+  // Farthest first; each stretch of water marked with its top.
   int16_t wt = 0;
+  bool wasWater = false;
   for (int k = 0; k < m; k++) {
-    out[k].wt = 0;
-    if (out[k].fl & KF_WATER) {
-      if (k == 0 || !(out[k - 1].fl & KF_WATER)) wt = out[k].y;
-      out[k].wt = wt;
-    }
+    Knot q = src[m - 1 - k];
+    const bool w = q.fl & KF_WATER;
+    if (w && !wasWater) wt = q.y;
+    q.wt = w ? wt : 0;
+    wasWater = w;
+    out[k] = q;
   }
   return m;
 }
@@ -1478,7 +1477,7 @@ static inline uint16_t landAt(const Knot *C, int k, int n, int y16, int X, int r
 // order between its own, each in one transfer left going while it works.
 // A band waits for its slot until the band SLOTS before it is out.
 
-static const int BW = 24, BANDS = SW / BW, SLOTS = 6;
+static const int BW = 24, BANDS = SW / BW, SLOTS = 5;
 static uint16_t *s_port[SLOTS] = {}; // bands in the panel's order: BW rows of SH pixels
 static int s_nextBand = 0;
 static volatile int s_sentBands = 0; // bands wholly out (the last one sent may still be going)
@@ -1815,6 +1814,21 @@ static void pLine(const PBand &B, float x0, float y0, float x1, float y1, float 
   float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
   pPoly(B, q, 4, c, a);
 }
+// A rectangle, corner and size in half-resolution panel units (as Raster::rect).
+static void pRect(const PBand &B, float x, float y, float w, float h, uint16_t c, uint8_t a) {
+  x *= 2; y *= 2; w *= 2; h *= 2;
+  if (w <= 0 || h <= 0) return;
+  float xr = x + w;
+  if (x > 30000 || xr < -30000) return;
+  if (x < -1) x = -1;
+  if (xr > 30000) xr = 30000;
+  int x0, x1, y0, y1;
+  coverPx(x, xr, x0, x1);
+  coverPx(y, y + h, y0, y1);
+  if (y0 < B.top) y0 = B.top;
+  if (y1 > B.top + BW) y1 = B.top + BW;
+  for (int yy = y0; yy < y1; yy++) pSpan(B, yy, x0, x1, c, a);
+}
 // An axis-aligned ellipse, centre and radii in half-resolution panel units.
 IRAM_ATTR static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float ry, uint16_t c, uint8_t a) {
   cx *= 2; cy *= 2; rx *= 2; ry *= 2;
@@ -1873,7 +1887,7 @@ IRAM_ATTR static void replayBand(uint16_t *buf, int k, bool fl) {
         // The corner that becomes the top left: (x, y + h) turned over, (x + w, y) not.
         if (fl) toPanel(fl, f[0], f[1] + f[3], ax, ay);
         else toPanel(fl, f[0] + f[2], f[1], ax, ay);
-        if (o.kind == OP_RECT) Raster::rect(ax, ay, f[3], f[2], o.c, o.a);
+        if (o.kind == OP_RECT) pRect(B, ax, ay, f[3], f[2], o.c, o.a);
         else Raster::roundRect(ax, ay, f[3], f[2], f[4], o.c, o.a);
         break;
       case OP_TEXT: {
