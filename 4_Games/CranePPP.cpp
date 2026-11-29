@@ -240,6 +240,19 @@ static void ellipse(float cx, float cy, float rx, float ry, uint16_t c, uint8_t 
 static void circle(float cx, float cy, float r, uint16_t c, uint8_t a = 255) { ellipse(cx, cy, r, r, c, a); }
 static void ellipseRot(float cx, float cy, float rx, float ry, float ang, uint16_t c, uint8_t a = 255) {
   if (!s_record) { Raster::ellipseRot(cx, cy, rx, ry, ang, c, a); return; }
+  if (fmaxf(rx, ry) < 5) {
+    // Small (a leaf, a petal): an octagon, its corners worked out once here
+    // rather than in every strip it touches.
+    static const float CS[8] = {1, 0.7071f, 0, -0.7071f, -1, -0.7071f, 0, 0.7071f};
+    float p[16], ca = cosf(ang), sa = sinf(ang);
+    for (int i = 0; i < 8; i++) {
+      float ex = CS[i] * rx, ey = CS[(i + 6) & 7] * ry;
+      p[i * 2] = cx + ex * ca - ey * sa;
+      p[i * 2 + 1] = cy + ex * sa + ey * ca;
+    }
+    poly(p, 8, c, a);
+    return;
+  }
   if (!a) return;
   float m = fmaxf(rx, ry);
   float *f = addOp(OP_ELLROT, 5, c, a, cx - m, cx + m);
@@ -1306,6 +1319,7 @@ static void startAsync(Job j) {
 }
 // The land on both cores: this one starts at once; the second joins as soon
 // as it is free, and the two share the rest a group of columns at a time.
+static void stealStrips();
 static void terrainShared() {
   __atomic_store_n(&s_tNext, 0, __ATOMIC_RELEASE);
   bool handed = false;
@@ -1317,6 +1331,7 @@ static void terrainShared() {
     if (i0 >= FW) break;
     drawTerrainCols(i0, i0 + TCHUNK < FW ? i0 + TCHUNK : FW);
   }
+  if (!handed) stealStrips();
   uint32_t w0 = micros();
   if (handed) waitAsync();
   s_parWait += micros() - w0;
@@ -2521,15 +2536,18 @@ static void makeGrade() {
   }
 }
 
-static void gradeHaze() {
+static void gradeSun() {
   // The sun's columns: a wide soft bump round the sun's place on screen.
   const bool sunUp = s_tod != T_NIGHT;
   for (int i = 0; i < FW; i++) {
     float dx = (i - s_sunX) / 70.0f;
     s_sunA[i] = sunUp ? (uint8_t)(32 * expf(-dx * dx) * (s_tod == T_DAY ? 0.5f : 1.0f)) : 0;
   }
+}
+// Grades rows [y0, y1) (gradeSun first).
+static void gradeHaze(int y0, int y1) {
   const uint32_t hz = sp565(rgb(W->haze)), sn = sp565(rgb(mixHex(W->sun, W->haze, 0.3f)));
-  for (int y = 0; y < FH; y++) {
+  for (int y = y0; y < y1; y++) {
     uint16_t *row = s_frame + y * FW;
     const uint8_t *dep = s_depth + y * FW;
     for (int i = 0; i < FW; i++) {
@@ -2565,7 +2583,9 @@ static inline uint32_t avg565(uint32_t a, uint32_t b) { return (a & b) + (((a ^ 
 // goes out through one window, each strip queued as soon as the last is
 // out. Everything stays in fast memory; no full-size picture is kept.
 
-static const int STRIP_H = 8, STRIPS = SW / STRIP_H, SLOTS = 3; // +++: one core draws, two strips go out
+static const int STRIP_H = 8, STRIPS = SW / STRIP_H, SLOTS = 4; // at most; s_nSlots are in use
+static int s_nSlots = SLOTS;
+static volatile bool s_stripsOn = false; // the second core is making the last frame's strips
 static uint16_t *s_port[SLOTS] = {}; // strips, in the panel's order (and byte order, for DMA)
 static int s_nextStrip = 0;
 static volatile int s_sentStrips = 0; // strips wholly out: their slots are free
@@ -2822,19 +2842,19 @@ static void sendStrip(int k) {
   if (s_bus) {
     // Queued, it goes out by itself; if the driver won't queue it, it goes
     // the waiting way (and counts as out at once).
-    if (s_bus->pixelsQueueAsync(s_port[k % SLOTS], STRIP_H * SH)) s_queued++;
-    else { s_bus->pixelsQueue(s_port[k % SLOTS], STRIP_H * SH); while (!s_bus->pixelsIdle()) {} s_queued++; s_out++; s_lostQueue++; }
+    if (s_bus->pixelsQueueAsync(s_port[k % s_nSlots], STRIP_H * SH)) s_queued++;
+    else { s_bus->pixelsQueue(s_port[k % s_nSlots], STRIP_H * SH); while (!s_bus->pixelsIdle()) {} s_queued++; s_out++; s_lostQueue++; }
     return;
   }
 #endif
-  s_panel->draw16bitRGBBitmap(0, k * STRIP_H, s_port[k % SLOTS], SH, STRIP_H);
+  s_panel->draw16bitRGBBitmap(0, k * STRIP_H, s_port[k % s_nSlots], SH, STRIP_H);
   s_queued++;
 }
 
 static inline int takeStrip() { return __atomic_fetch_add(&s_nextStrip, 1, __ATOMIC_ACQ_REL); }
 static inline bool stripReady(int k) { return __atomic_load_n(&s_ready[k], __ATOMIC_ACQUIRE); }
 static void drawTaken(int k) {
-  drawStrip(k, s_port[k % SLOTS]);
+  drawStrip(k, s_port[k % s_nSlots]);
   __atomic_store_n(&s_ready[k], 1, __ATOMIC_RELEASE);
 }
 
@@ -2862,6 +2882,28 @@ static void opStats() {
 
 // On the second core: the whole screen from the last frame, strip by strip,
 // each queued to the panel as soon as it is made (two at most in flight).
+// Takes the next strip, if its slot is free, and draws it (on either core).
+static bool takeFreeStrip(bool second) {
+  int n = __atomic_load_n(&s_nextStrip, __ATOMIC_ACQUIRE);
+  if (n >= STRIPS || n - s_nSlots >= __atomic_load_n(&s_sentStrips, __ATOMIC_ACQUIRE)) return false;
+  if (!__atomic_compare_exchange_n(&s_nextStrip, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+  (void)second;
+  drawTaken(n);
+  return true;
+}
+// The main core, its share of the land done: helps with the last frame's
+// strips while the second core still has some to make.
+static void stealStrips() {
+  if (!__atomic_load_n(&s_stripsOn, __ATOMIC_ACQUIRE)) return;
+  uint32_t t0 = micros();
+  while (__atomic_load_n(&s_stripsOn, __ATOMIC_ACQUIRE) && __atomic_load_n(&s_nextStrip, __ATOMIC_ACQUIRE) < STRIPS) takeFreeStrip(false);
+  s_spin[0] += micros() - t0;
+  // Drawing strips moved this core's raster target: back to the frame.
+  Raster::target(s_frame, FW, FH);
+  Raster::setScale(1);
+  Raster::smooth(false);
+}
+
 static void stripsAll(int, int) {
   uint32_t t0 = micros();
   s_flip = s_gfx->flipped();
@@ -2874,14 +2916,17 @@ static void stripsAll(int, int) {
   }
 #endif
   s_queued = s_out = 0;
-  for (int k = 0; k < STRIPS; k++) {
-    uint32_t w0 = micros();
-    while (k - s_out >= SLOTS) collectSent();     // its slot is still going out
-    s_prof[0][3] += micros() - w0;
-    drawStrip(k, s_port[k % SLOTS]);
-    while (s_queued - s_out >= 2) collectSent();
-    sendStrip(k);
+  memset((void *)s_ready, 0, sizeof(s_ready));
+  __atomic_store_n(&s_sentStrips, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_nextStrip, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_stripsOn, true, __ATOMIC_RELEASE);
+  while (s_out < STRIPS) {
+    collectSent();
+    __atomic_store_n(&s_sentStrips, s_out, __ATOMIC_RELEASE); // those slots are free
+    if (s_queued < STRIPS && s_queued - s_out < 2 && stripReady(s_queued)) { sendStrip(s_queued); continue; }
+    if (takeFreeStrip(true)) continue;
   }
+  __atomic_store_n(&s_stripsOn, false, __ATOMIC_RELEASE);
 #ifndef PC_SIM
   if (s_bus) {
     s_bus->pixelsEnd();
@@ -2951,12 +2996,21 @@ static void renderStrips() {
   s_usPresent += micros() - t0;
 }
 
+// The second core mirrors the water, says so, and grades the top half; the
+// main core grades the bottom half once the mirroring is done (gradeLower).
+static volatile bool s_reflDone = false;
 static void reflectGradeJob(int, int) {
   uint32_t a = micros();
   drawReflections();
+  gradeSun();
+  __atomic_store_n(&s_reflDone, true, __ATOMIC_RELEASE);
   uint32_t b = micros();
-  gradeHaze();
+  gradeHaze(0, FH / 2);
   s_usPart[2] += b - a; s_usPart[3] += micros() - b;
+}
+static void gradeLower() {
+  while (!__atomic_load_n(&s_reflDone, __ATOMIC_ACQUIRE)) {}
+  gradeHaze(FH / 2, FH);
 }
 
 // The soft things, into the half-size land once it is mirrored and graded:
@@ -3002,6 +3056,7 @@ static void drawWorld() {
   uint32_t tb = micros();
   // The second core mirrors the water and grades the land while this one
   // records everything drawn over it (which reads only the depths).
+  s_reflDone = false;
   runAsync(reflectGradeJob);
   uint32_t t1 = micros();
   s_usPart[0] += ta - t0; s_usPart[1] += tb - ta;
@@ -3196,6 +3251,7 @@ static void render() {
   // go into it, then the screen is made and sent in strips.
   s_record = false;
   uint32_t w0 = micros();
+  gradeLower();
   waitAsync();
   uint32_t w1 = micros();
   Raster::smooth(false);
@@ -3313,9 +3369,17 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   // The strips (fast DMA memory when there is room) and the display list (PSRAM).
   s_buf[1] = nullptr;
   bool dma = true;
+  s_nSlots = 0;
   for (int k = 0; k < SLOTS; k++) {
     s_port[k] = (uint16_t *)heap_caps_malloc(SH * STRIP_H * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!s_port[k]) { dma = false; s_port[k] = (uint16_t *)heap_caps_malloc(SH * STRIP_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+    if (!s_port[k]) break;
+    s_nSlots++;
+  }
+  if (s_nSlots < 3) { // not enough fast memory: the slow way
+    dma = false;
+    for (int k = 0; k < SLOTS; k++) { heap_caps_free(s_port[k]); s_port[k] = nullptr; }
+    for (int k = 0; k < 3; k++) s_port[k] = (uint16_t *)heap_caps_malloc(SH * STRIP_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_nSlots = 3;
   }
 #ifndef PC_SIM
   s_bus = dma ? HalfRes::fastBus() : nullptr;
@@ -3331,7 +3395,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_rOps = s_opsB[1]; s_rF = s_fpoolB[1]; s_rC = s_cpoolB[1]; s_rN = 0;
   s_zs = (ZStep *)heap_caps_malloc(sizeof(ZStep) * 420, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   bool stripsOk = s_zs && s_opsB[0] && s_opsB[1] && s_fpoolB[0] && s_fpoolB[1] && s_cpoolB[0] && s_cpoolB[1] && s_back;
-  for (int k = 0; k < SLOTS; k++) stripsOk = stripsOk && s_port[k];
+  for (int k = 0; k < s_nSlots; k++) stripsOk = stripsOk && s_port[k];
   if (!stripsOk) {
     freeStrips();
     heap_caps_free(s_buf[0]); s_buf[0] = nullptr; // so the check below gives up cleanly
@@ -3350,7 +3414,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
     return false;
   }
 #ifndef PC_SIM
-  Serial.printf("Crane+++: send slots %s, bus %s, far map %s\n", dma ? "DMA" : "PSRAM (slow path)", s_bus ? "fast (queued DMA)" : "none (slow draw calls)",
+  Serial.printf("Crane+++: %d send slots %s, bus %s, far map %s\n", s_nSlots, dma ? "DMA" : "PSRAM (slow path)", s_bus ? "fast (queued DMA)" : "none (slow draw calls)",
                 mipFast ? "in fast memory" : "in PSRAM");
 #endif
 #ifndef PC_SIM
