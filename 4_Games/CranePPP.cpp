@@ -72,6 +72,10 @@ static uint16_t *s_frame = nullptr, *s_front = nullptr;
 static uint8_t *s_depth = nullptr; // per pixel: distance * 254 / ZFAR (255 = sky)
 static uint32_t *s_map = nullptr;
 static uint32_t *s_mip1 = nullptr, *s_mip2 = nullptr; // 256 and 128 square: the map, averaged
+// The highest ground in each 8 x 8 block and the blocks round it (whole
+// units, rounded up; water counts at sea level), and in the whole land.
+static uint8_t *s_hmax = nullptr; // 64 x 64, PSRAM
+static int s_hmaxAll = 255;
 static Preferences s_prefs;
 
 static Mode s_mode = Mode::Title;
@@ -956,12 +960,35 @@ static void makeWorld(int which, int tod) {
   };
   down(s_map, N, s_mip1);
   down(s_mip1, N / 2, s_mip2);
+  if (s_hmax) {
+    uint8_t *hm = s_hmax;
+    int all = SEA;
+    for (int by = 0; by < 64; by++)
+      for (int bx = 0; bx < 64; bx++) {
+        int m = SEA;
+        for (int y = by * 8; y < by * 8 + 8; y++)
+          for (int x = bx * 8; x < bx * 8 + 8; x++) { int h = heightAt(x, y); if (h > m) m = h; }
+        hm[by * 64 + bx] = (uint8_t)(m < 255 ? m + 1 : 255);
+        if (m + 1 > all) all = m + 1;
+      }
+    s_hmaxAll = all > 255 ? 255 : all;
+    uint8_t tmp[64];
+    for (int by = 0; by < 64; by++) {
+      for (int bx = 0; bx < 64; bx++) tmp[bx] = max(hm[by * 64 + bx], max(hm[by * 64 + ((bx + 63) & 63)], hm[by * 64 + ((bx + 1) & 63)]));
+      memcpy(hm + by * 64, tmp, 64);
+    }
+    for (int bx = 0; bx < 64; bx++) {
+      for (int by = 0; by < 64; by++) tmp[by] = max(hm[by * 64 + bx], max(hm[((by + 63) & 63) * 64 + bx], hm[((by + 1) & 63) * 64 + bx]));
+      for (int by = 0; by < 64; by++) hm[by * 64 + bx] = tmp[by];
+    }
+  }
 }
 
 // Clouds painted on the sky (a band all round, tiling in azimuth) and the
 // water's ripples (a small tiling table), both from noise.
 static const int CW = 256, CH = 40;
 static uint8_t *s_clouds = nullptr;
+static uint16_t *s_cloudCol = nullptr; // each cloud texel's shaded colour (made with the world), PSRAM
 #define s_ripple (s_mem->ripple)
 
 static void makeSkyTables() {
@@ -1105,10 +1132,11 @@ static void drawSky() {
       if (cy >= CH) continue;
       int a = s_clouds[cy * CW + cx];
       if (a < 8) continue;
+      uint16_t &p = s_frame[y * FW + i];
+      if (s_cloudCol) { p = blend(p, s_cloudCol[cy * CW + cx], (uint8_t)((a * 243) >> 8)); continue; } // shaded once per world
       int a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + cx] : 0; // more cloud above: the underside
       float k = clampf(0.62f + (a - a2) / 140.0f, 0.15f, 1);
       uint16_t col = rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k));
-      uint16_t &p = s_frame[y * FW + i];
       p = blend(p, col, (uint8_t)(a * 0.95f));
     }
   }
@@ -1153,6 +1181,9 @@ long g_simSamples = 0;
 // (fog, mist, detail, the map level), made once per world, so the land can
 // be drawn in small groups of columns without redoing them per group.
 struct ZStep { float z, dz; int16_t fa, mz, dhRow, detAmt, wa; uint8_t lvl, db; int32_t cliffDh; };
+#ifndef FAR_GROW
+#define FAR_GROW 1.03f
+#endif
 static ZStep *s_zs = nullptr; // 420 of them, in PSRAM (read in order; fast memory is short)
 static int s_nzs = 0;
 static void makeZSteps() {
@@ -1172,7 +1203,7 @@ static void makeZSteps() {
     Z.wa = (int16_t)(40 + (int)(150 * zf));
     Z.db = (uint8_t)(zf * 250) & 0xFE; // even; odd marks water
     z += dz;
-    dz *= z < 80 ? 1.018f : 1.022f; // far off, texels are under a pixel: bigger steps
+    dz *= z < 80 ? 1.018f : FAR_GROW; // far off, texels are under a pixel: bigger steps
   }
 }
 
@@ -1201,11 +1232,23 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
     const int fa = Z.fa, mz = Z.mz, dhRow = Z.dhRow, cliffDh = Z.cliffDh, detAmt = Z.detAmt, wa = Z.wa;
     const uint8_t db = Z.db;
     const float camOff = c.h * invz, hk = invz / 256;
+    // A column is done once its open rows are all above where even the
+    // highest ground could still show from here on (no further sample can).
+    const float doneOff = (c.h - s_hmaxAll) * (c.h >= s_hmaxAll ? SCALE / ZFAR : invz);
+    const float hb256 = hk * 256; // rows per world unit at this depth
     open = 0;
     for (int i = i0; i < i1; i++, px += dpx, py += dpy) {
       int yb = ybuf[i];
       if (yb <= 0) continue;
+      if (yb <= hcol[i] + doneOff) { ybuf[i] = 0; continue; }
       open++;
+      if (s_hmax) {
+        // Skip the sample when even the highest ground in its block would not
+        // reach this column's open rows (before reading the map).
+        int jx0 = (px >> 8) << lvl, jy0 = (py >> 8) << lvl;
+        int hb = s_hmax[((jy0 >> 3) & 63) * 64 + ((jx0 >> 3) & 63)];
+        if (hcol[i] + camOff - hb * hb256 >= yb) continue;
+      }
 #ifdef PC_SIM
       g_simSamples += i < FW / 2 ? 1 : 65536;
 #endif
@@ -1395,14 +1438,20 @@ static void drawReflections() {
 // Things in the air: projection, depth-tested
 // ---------------------------------------------------------------------------
 
+// The camera's turn and tilt, worked out again only when they change (this
+// is called some 1500 times a frame, all on the main core).
+static float s_pjYaw = 1e9f, s_pjRoll = 1e9f, s_pjFx = 1, s_pjFy = 0, s_pjT = 0;
 static bool project(float wx, float wy, float wz, float &sx, float &sy, float &zc) {
+  if (s_cam.yaw != s_pjYaw) { s_pjYaw = s_cam.yaw; s_pjFx = cosf(s_pjYaw); s_pjFy = sinf(s_pjYaw); }
+  if (s_cam.roll != s_pjRoll) { s_pjRoll = s_cam.roll; s_pjT = tanf(s_pjRoll); }
   float dx = wx - s_cam.x, dy = wy - s_cam.y;
-  float fx = cosf(s_cam.yaw), fy = sinf(s_cam.yaw);
+  const float fx = s_pjFx, fy = s_pjFy;
   zc = dx * fx + dy * fy;
   float xc = -dx * fy + dy * fx;
   if (zc < NEAR) return false;
-  sx = FW / 2 + xc / zc * SCALE;
-  sy = s_cam.horizon + (s_cam.h - wz) / zc * SCALE + (sx - FW / 2) * tanf(s_cam.roll);
+  float iz = SCALE / zc;
+  sx = FW / 2 + xc * iz;
+  sy = s_cam.horizon + (s_cam.h - wz) * iz + (sx - FW / 2) * s_pjT;
   return true;
 }
 
@@ -2492,6 +2541,7 @@ static int s_cur = 0;
 
 static const int SW = HalfRes::W, SH = HalfRes::H;
 static uint32_t s_usStrips = 0;
+static uint32_t s_usRender = 0, s_usUpd = 0; // render() per frame, summed (the rest of frame() is the game's update)
 static uint32_t s_usPart[4]; // sky, terrain, reflections, grade (us, summed)
 
 static inline uint32_t sp565(uint32_t c) { return (c | (c << 16)) & 0x07E0F81F; }
@@ -2614,9 +2664,10 @@ static void IRAM_ATTR upscaleStrip(uint16_t *out, int r0) {
   for (int r = 0; r < STRIP_H; r++) {
     int py = r0 + r, X = s_flip ? py : SW - 1 - py;
     int sx = X >> 1;
-    const uint16_t *src = s_back + sx;
-    if ((X & 1) && sx + 1 < FW) for (int sy = 0; sy < FH; sy++) col[sy] = (uint16_t)avg565(src[sy * FW], src[sy * FW + 1]);
-    else for (int sy = 0; sy < FH; sy++) col[sy] = src[sy * FW];
+    // s_back holds the frame column by column: each read runs straight on.
+    const uint16_t *src = s_back + sx * FH;
+    if ((X & 1) && sx + 1 < FW) { const uint16_t *s2 = src + FH; for (int sy = 0; sy < FH; sy++) col[sy] = (uint16_t)avg565(src[sy], s2[sy]); }
+    else for (int sy = 0; sy < FH; sy++) col[sy] = src[sy];
     uint16_t *o = out + r * SH;
     if (!s_flip) {
       for (int sy = 0; sy < FH; sy++) {
@@ -2939,7 +2990,16 @@ static void stripsAll(int, int) {
 
 static volatile bool s_copied = true; // the frame has been copied for the strips: free to draw over
 static void copyAndStrips(int, int) {
-  memcpy(s_back, s_frame, (size_t)FW * FH * 2);
+  // Turned to columns (in 16 x 16 tiles, so each write fills whole cache lines).
+  for (int ty = 0; ty < FH; ty += 16)
+    for (int tx = 0; tx < FW; tx += 16) {
+      const int ye = ty + 16 < FH ? ty + 16 : FH, xe = tx + 16 < FW ? tx + 16 : FW;
+      for (int x = tx; x < xe; x++) {
+        uint16_t *d = s_back + x * FH;
+        const uint16_t *sp = s_frame + x;
+        for (int y = ty; y < ye; y++) d[y] = sp[y * FW];
+      }
+    }
   __atomic_store_n(&s_copied, true, __ATOMIC_RELEASE);
   stripsAll(0, 0);
 }
@@ -3290,6 +3350,17 @@ static void buildWorld(int which, int tod) {
   uint32_t t0 = millis();
   makeWorld(which, tod);
   makeSkyTables();
+  if (s_cloudCol) {
+    float cr, cg, cb, sr, sg, sb;
+    unhex(W->cloud, cr, cg, cb);
+    unhex(mixHex(W->skyHorizon, W->shade, 0.35f), sr, sg, sb);
+    for (int cy = 0; cy < CH; cy++)
+      for (int cx = 0; cx < CW; cx++) {
+        int a = s_clouds[cy * CW + cx], a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + cx] : 0;
+        float k = clampf(0.62f + (a - a2) / 140.0f, 0.15f, 1);
+        s_cloudCol[cy * CW + cx] = rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k));
+      }
+  }
   makeGrade();
   makeZSteps();
   s_built = true;
@@ -3341,6 +3412,7 @@ static void freeStrips() {
   s_ops = nullptr; s_fpool = nullptr; s_cpool = nullptr; s_rOps = nullptr; s_rN = 0;
   heap_caps_free(s_back); s_back = nullptr;
   heap_caps_free(s_zs); s_zs = nullptr; s_nzs = 0;
+  heap_caps_free(s_hmax); s_hmax = nullptr;
 #ifndef PC_SIM
   s_bus = nullptr;
 #endif
@@ -3370,6 +3442,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   if (!s_mem) s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_map = (uint32_t *)heap_caps_malloc((size_t)N * N * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_clouds = (uint8_t *)heap_caps_malloc(CW * CH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_cloudCol = (uint16_t *)heap_caps_malloc(CW * CH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); // (without it, the slow way)
   s_mip1 = (uint32_t *)heap_caps_malloc((size_t)N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   // The second frame (sending one while drawing the other) and the far map
   // go in fast memory when there's room; without them it all still works.
@@ -3405,6 +3478,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_ops = s_opsB[0]; s_fpool = s_fpoolB[0]; s_cpool = s_cpoolB[0];
   s_rOps = s_opsB[1]; s_rF = s_fpoolB[1]; s_rC = s_cpoolB[1]; s_rN = 0;
   s_zs = (ZStep *)heap_caps_malloc(sizeof(ZStep) * 420, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_hmax = (uint8_t *)heap_caps_malloc(64 * 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); // (without it, no skipping)
   bool stripsOk = s_zs && s_opsB[0] && s_opsB[1] && s_fpoolB[0] && s_fpoolB[1] && s_cpoolB[0] && s_cpoolB[1] && s_back;
   for (int k = 0; k < s_nSlots; k++) stripsOk = stripsOk && s_port[k];
   if (!stripsOk) {
@@ -3479,6 +3553,7 @@ void exit() {
   heap_caps_free(s_depth); s_depth = nullptr;
   heap_caps_free(s_map); s_map = nullptr;
   heap_caps_free(s_clouds); s_clouds = nullptr;
+  heap_caps_free(s_cloudCol); s_cloudCol = nullptr;
   heap_caps_free(s_mip1); s_mip1 = nullptr;
   heap_caps_free(s_mip2); s_mip2 = nullptr;
   heap_caps_free(s_mem); s_mem = nullptr;
@@ -3576,6 +3651,7 @@ void key(const InputEvent &ev) {
 
 void frame(Input &input, TouchInput &touch, int32_t wheel) {
   if (!s_active) return;
+  uint32_t tf0 = micros();
   static uint32_t last = 0, perfAt = 0, frames = 0;
   uint32_t now = millis();
   float dt = last ? (now - last) / 1000.0f : 0.03f;
@@ -3615,7 +3691,10 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   if (s_mode == Mode::Over && s_landWater) landStep(dt);
   updateWater(dt);
   if (s_auto && s_mode == Mode::Over && s_modeT > 2) { newFlight(); setMode(Mode::Play); }
+  uint32_t tr0 = micros();
+  s_usUpd += tr0 - tf0;
   render();
+  s_usRender += micros() - tr0;
 
   frames++;
   if (now - perfAt > 4000) {
@@ -3629,6 +3708,8 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     }
     Serial.printf("Crane+++ land parts us: sky %lu terrain %lu reflect %lu grade %lu\n", (unsigned long)(s_usPart[0] / (frames ? frames : 1)),
                   (unsigned long)(s_usPart[1] / (frames ? frames : 1)), (unsigned long)(s_usPart[2] / (frames ? frames : 1)), (unsigned long)(s_usPart[3] / (frames ? frames : 1)));
+    Serial.printf("Crane+++ frame: update %lu, render %lu us of %lu\n", (unsigned long)(s_usUpd / (frames ? frames : 1)), (unsigned long)(s_usRender / (frames ? frames : 1)), (unsigned long)((now - perfAt) * 1000 / (frames ? frames : 1)));
+    s_usRender = 0; s_usUpd = 0;
     Serial.printf("Crane+++ parallel us: main half %lu, waiting %lu\n", (unsigned long)(s_parMain / (frames ? frames : 1)), (unsigned long)(s_parWait / (frames ? frames : 1)));
     s_parMain = s_parWait = 0;
     Serial.printf("Crane+++ main: sending %lu us, collecting %lu us, waiting for grade %lu us, soft %lu us\n", (unsigned long)(s_spin[0] / (frames ? frames : 1)),
