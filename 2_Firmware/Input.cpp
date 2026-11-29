@@ -58,8 +58,13 @@ void Input::poll() {
 
   unsigned long now = millis();
 
+  // All the buttons in one read of the seesaw (one I2C exchange instead of
+  // one per button: ~4 ms a call before, which every game paid each frame).
+  uint32_t mask = 0;
+  for (auto &k : _keys) mask |= 1ul << k.pin;
+  uint32_t bits = _ss.digitalReadBulk(mask);
   for (auto &k : _keys) {
-    bool raw = !_ss.digitalRead(k.pin); // seesaw buttons are active-low (pulled up)
+    bool raw = !(bits & (1ul << k.pin)); // seesaw buttons are active-low (pulled up)
     if (raw != k.raw) {
       k.raw = raw;
       k.lastChangeMs = now;
