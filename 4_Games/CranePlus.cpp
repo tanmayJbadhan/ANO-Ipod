@@ -1016,9 +1016,15 @@ static void skyPrepare() {
   const float shear = tanf(s_cam.roll);
   const bool night = s_tod == T_NIGHT;
   const float strength = night ? 0 : s_tod == T_DAY ? 0.5f : 1.0f;
+  static float colAng[SW]; // each column's angle from the view's centre (fixed)
+  static bool angDone = false;
+  if (!angDone) {
+    for (int X = 0; X < SW; X++) colAng[X] = atanf(((X + 0.5f) * 0.5f - FW / 2) / SCALE);
+    angDone = true;
+  }
   for (int X = 0; X < SW; X++) {
     float hx = (X + 0.5f) * 0.5f - FW / 2; // half-resolution offset from the centre
-    float a = atanf(hx / SCALE);
+    float a = colAng[X];
     SkyCol &q = s_skyCol[X];
     q.hz = (int16_t)((s_cam.horizon + hx * shear) * 2);
     float az = s_cam.yaw + a + s_t * 0.004f;
