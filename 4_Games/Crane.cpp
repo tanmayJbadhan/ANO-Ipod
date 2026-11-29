@@ -1239,6 +1239,23 @@ static void makeZSteps() {
   }
 }
 
+#ifndef EDGE_COLS
+#define EDGE_COLS (FW / 4) // columns at each side where only every other one is marched (0: none)
+#endif
+static inline bool edgeSkip(int i) { return (i & 1) && (i < EDGE_COLS || i >= FW - EDGE_COLS); }
+// The edge columns that were not marched: each the average of its two
+// neighbours (the depth of the left one, for what is drawn over the land).
+static void fillEdgeCols() {
+  for (int i = 1; i < FW; i += 2) {
+    if (!edgeSkip(i)) continue;
+    const int l = i - 1, r = i + 1 < FW ? i + 1 : i - 1;
+    for (int y = 0; y < FH; y++) {
+      uint32_t a = s_frame[y * FW + l], b = s_frame[y * FW + r];
+      s_frame[y * FW + i] = (uint16_t)((a & b) + (((a ^ b) & 0xF7DE) >> 1));
+      s_depth[y * FW + i] = s_depth[y * FW + l];
+    }
+  }
+}
 static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
@@ -1247,6 +1264,10 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
   int32_t pH[FW]; // the last sample's height in each column, to tell a cliff from a slope
   float hcol[FW];
   for (int i = i0; i < i1; i++) { ybuf[i] = FH; pR[i] = -1; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
+  // Sharper middle, softer edges: in the outer quarters of the screen only
+  // every other column is marched (the rest are filled in afterwards from
+  // their neighbours, see fillEdgeCols). A closed column costs nothing here.
+  for (int i = i0; i < i1; i++) if (edgeSkip(i)) ybuf[i] = 0;
   const float OFF = 65536.0f;
   int open = i1 - i0;
   for (int si = 0; si < s_nzs && open > 0; si++) {
@@ -3176,6 +3197,7 @@ static void drawWorld() {
   drawSky();
   uint32_t ta = micros();
   drawTerrain();
+  fillEdgeCols();
   drawSkyOver();
   uint32_t tb = micros();
   // The second core mirrors the water and grades the land while this one

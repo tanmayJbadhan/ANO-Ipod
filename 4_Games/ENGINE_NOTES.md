@@ -66,8 +66,14 @@ panel bus   : strips of last frame queued by DMA, one window per frame
   the near forest). Taking the nearest texel's colour far off brought back
   vertical streaks. Together these gave ~2 ms a frame: with both cores
   contending, fewer samples pay back less than you'd expect.
-- **Result** (fixed bench, frames 30-330): Maple Hollow 18.3 fps, River
-  Citadel 20.3, Snow Lake 19.0, White Cliffs 19.1 - from 7.5 for the first
+- **Sharper middle, softer edges.** In the outer quarter of the screen on
+  each side only every other column is marched; the others are the average
+  of their neighbours. The eye is on the hero and the way ahead; the edges
+  are side vision, and moving. Invisible at full size, slightly smoother
+  sideways zoomed in - and it removes whole columns (the march cost is per
+  column-step, so this pays where sharing samples did not): +1.2-1.5 fps.
+- **Result** (fixed bench, frames 30-330): Maple Hollow 19.5 fps, River
+  Citadel 21.8, Snow Lake 20.3, White Cliffs 20.3 - from 7.5 for the first
   full-size version and ~13 for the first strip renderer.
 - **Smooth the generator, not the renderer.** A talus pass (no slope steeper
   than 3 units a texel) removed the comb of vertical stripes on cliffs; a
@@ -98,8 +104,9 @@ Ideas checked after reaching ~18-20 fps (none kept):
 - A cached far-land layer refreshed every few frames: beyond 150 units are
   only 31% of the steps (~3-4 ms a frame), while a climb moves the far land
   5-10 screen pixels between refreshes - a visible crack where near meets far.
-- What is left is the cost of stepping each column's ray at all; the next
-  real gain needs fewer columns where it shows, or a different renderer.
+- What is left is the cost of stepping each column's ray at all, so the
+  gain had to come from fewer columns where they show least (the edges,
+  above).
 
 What did **not** help (measured): a more compact map layout (the march is
 not cache-miss bound: forcing the 64 KB mip was only 10-15% faster), integer
