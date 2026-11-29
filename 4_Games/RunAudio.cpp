@@ -229,6 +229,20 @@ static void synthTask(void *) {
     const float hpA = 1.0f / (1.0f + TWO_PI_F * 50.0f / RATE); // 50 Hz high-pass
     static float mbuf[BLOCK];
     void (*music)(float *, int) = s_music;
+    // Silence (a game playing only its one-shot effects, none sounding now):
+    // a block of zeros, not 256 samples of filters run at zero volume. That
+    // was ~4 ms of this core in every 55 ms game frame.
+    {
+      bool voice = false;
+      for (const Voice &v : s_voices) if (v.on) { voice = true; break; }
+      if (!voice && !music && !s_stopReq && ng.v < 1e-4f && iceG.v < 0.001f && evG.v < 0.001f && twG.v < 0.0005f) {
+        memset(buf, 0, sizeof(buf));
+        size_t written;
+        s_busyUs += micros() - busyFrom;
+        i2s_write(I2S_NUM_0, buf, sizeof(buf), &written, portMAX_DELAY);
+        continue;
+      }
+    }
     if (music) music(mbuf, BLOCK);
 
     for (int n = 0; n < BLOCK; n++) {

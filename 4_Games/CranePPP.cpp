@@ -82,6 +82,7 @@ static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
 static bool s_benchDet = false; // bench: fixed seed and time step, so runs compare
+static uint32_t s_benchSeed = 0;  // bench: the land's seed (0: a new one each time)
 static uint32_t s_benchN = 0, s_benchAt = 0; // bench: frames flown, and when the timing began
 #ifdef PC_SIM
 static bool s_frozen = false, s_simLow = false; // sim: the pose held still; the pilot sent down to the water
@@ -748,7 +749,7 @@ static void makeWorld(int which, int tod) {
   s_tod = (uint8_t)tod;
   s_world = which;
   s_nChim = 0;
-  s_seed = esp_random() | 1;
+  s_seed = s_benchSeed ? s_benchSeed : esp_random() | 1; // (the bench: the same land every time)
   s_cls = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *avg = s_avg = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *shadow = s_shadow = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -3561,6 +3562,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_t = 0;
   s_auto = false;
   s_benchDet = false;
+  s_benchSeed = 0;
   setMode(Mode::Title);
   s_exit = false;
   RunAudio::start();
@@ -3613,8 +3615,8 @@ void benchAutopilot() {
   // First press: Maple Hollow at midday (the same land every time, to
   // compare builds); each press after: the next world.
   s_story = false;
-  if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
-  else if (s_world != 0 || s_tod != T_DAY) buildWorld(0, T_DAY);
+  s_benchSeed = 0x5EED1234u; // the same land every time
+  buildWorld(s_auto ? (s_world + 1) & 3 : 0, T_DAY);
   s_auto = true;
   // The same flight every time: a fixed seed and (in frame) a fixed step.
   s_benchDet = true;
@@ -3730,7 +3732,9 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   // the take-off; printed once).
   if (s_benchDet) {
     if (s_benchN == 30) s_benchAt = millis();
-    if (s_benchN == 330) Serial.printf("Crane+++ bench frames 30-330: %.2f ms/frame (%.1f fps)\n", (millis() - s_benchAt) / 300.0f, 300000.0f / (millis() - s_benchAt));
+    if (s_benchN == 330)
+      Serial.printf("Crane+++ bench frames 30-330: %.2f ms/frame (%.1f fps), heron at %.2f %.2f %.2f, world %d tod %d\n", (millis() - s_benchAt) / 300.0f,
+                    300000.0f / (millis() - s_benchAt), s_x, s_y, s_alt, s_world, (int)s_tod);
     s_benchN++;
   }
   render();
@@ -3752,6 +3756,7 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     s_usRender = 0; s_usUpd = 0;
     Serial.printf("Crane+++ parallel us: main half %lu, waiting %lu\n", (unsigned long)(s_parMain / (frames ? frames : 1)), (unsigned long)(s_parWait / (frames ? frames : 1)));
     s_parMain = s_parWait = 0;
+    Serial.printf("Crane+++ audio busy %lu us/frame\n", (unsigned long)(RunAudio::takeBusyUs() / (frames ? frames : 1)));
     Serial.printf("Crane+++ main waits/extra us: copy %lu, start mirroring %lu, HUD/text %lu, hand-off %lu\n", (unsigned long)(s_tl[0] / (frames ? frames : 1)), (unsigned long)(s_tl[1] / (frames ? frames : 1)), (unsigned long)(s_tl[2] / (frames ? frames : 1)), (unsigned long)(s_tl[3] / (frames ? frames : 1)));
     memset(s_tl, 0, sizeof(s_tl));
     Serial.printf("Crane+++ main: sending %lu us, collecting %lu us, waiting for grade %lu us, soft %lu us\n", (unsigned long)(s_spin[0] / (frames ? frames : 1)),
