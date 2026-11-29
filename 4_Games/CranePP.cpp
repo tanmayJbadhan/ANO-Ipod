@@ -1,7 +1,4 @@
-// Speed matters more than size here: every pixel of the screen goes through
-// the equations below (the Arduino build compiles for size).
-#pragma GCC optimize("O2")
-#include "CranePlus.h"
+#include "CranePP.h"
 #include "Raster.h"
 #include "RunAudio.h"
 #include "HalfRes.h"
@@ -16,17 +13,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
-#include <soc/spi_struct.h>
 #endif
 
 using namespace Raster;
 
-// Hot loops are kept as small functions of their own: inlined into one big
-// one, the processor runs out of registers and spends most of every pixel
-// moving values to and from the stack.
-#define NOINL __attribute__((noinline))
-
-namespace CranePlus {
+namespace CranePP {
 
 // ---------------------------------------------------------------------------
 // The frame, the camera, the world
@@ -52,10 +43,8 @@ struct Mem {
   uint8_t ripple[64 * 64];
   uint8_t cshadow[64 * 64]; // cloud shadows drifting over the land
   uint8_t strata[64 * 64];
-  uint8_t detail[64 * 64];
-  int8_t rel[64 * 64];
-  uint8_t hmax[64 * 64];    // highest ground in each 8 x 8 block and the blocks round it (whole units, rounded up)      // fine relief: the grain lit by the sun, added per pixel at full resolution  // fine grain on near ground, a quarter texel per cell  // rock layers on cliff faces: rows by height, columns by place
-  float heronV[64][3];
+  uint8_t detail[64 * 64];  // fine grain on near ground, a quarter texel per cell  // rock layers on cliff faces: rows by height, columns by place
+  float heronV[160][3];
 };
 static Mem *s_mem = nullptr;
 static const int SEA = 72;           // the water level, in height units
@@ -63,14 +52,20 @@ static const float ZFAR = 520;       // draw distance
 static const float TANF = 0.78f;     // tan of half the field of view (~76 degrees)
 static const float SCALE = (FW / 2) / TANF;
 static const float NEAR = 1.5f;
+// The chase camera: this far behind the heron and above her, looking
+// this far down the screen to the horizon - a little higher than White
+// Heron's, so the tops of her wings show.
+static const float CAMB = 24, CAMU = 10.5f, CAMH = 0.25f;
 
 enum class Mode : uint8_t { Title, Story, Play, Paused, Dying, Over, Clear, Ending };
 
 static bool s_active = false, s_exit = false;
 static LandscapeGFX *s_gfx = nullptr;
 static Arduino_GFX *s_panel = nullptr;
-// No frame: the screen is made a band at a time and sent (see "Bands").
-static const int SW = 456, SH = 280; // the screen, full resolution
+// Two frames: one is drawn (s_frame) while the second core sends the other,
+// the last one finished (s_front), to the panel.
+static uint16_t *s_frame = nullptr, *s_front = nullptr;
+static uint8_t *s_depth = nullptr; // per pixel: distance * 254 / ZFAR (255 = sky)
 static uint32_t *s_map = nullptr;
 static uint32_t *s_mip1 = nullptr, *s_mip2 = nullptr; // 256 and 128 square: the map, averaged
 static Preferences s_prefs;
@@ -78,7 +73,9 @@ static Preferences s_prefs;
 static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
-static bool s_benchFix = false; // the bench pilot: a fixed world, seed and time step, so every build draws the same frames
+#ifdef PC_SIM
+static bool s_frozen = false, s_simLow = false; // sim: the pose held still; the pilot sent down to the water
+#endif
 static int s_wishes = 0, s_rings = 0;
 static uint32_t s_best[4];
 static bool s_newBest = false;
@@ -89,6 +86,11 @@ static int s_world = 0; // the world made
 
 // The crane.
 static float s_x, s_y, s_alt, s_yaw, s_bank = 0, s_vz = 0, s_speed, s_wind, s_flap = 0, s_dist = 0;
+// The heron's pose, eased toward what she is doing (see drawHeron), and
+// her time with the water: a take-off from it, a landing on it.
+static float s_glide = 0, s_legs = 0, s_fold = 0, s_neck = 0, s_stand = 0;
+static float s_takeoff = 0, s_wakeT = 0, s_tipT = 0;
+static bool s_landWater = false, s_skimNoted = false;
 static float s_steer = 0, s_wheelSteer = 0;
 static bool s_up = false, s_down = false;
 
@@ -160,98 +162,31 @@ static void unhex(uint32_t c, float &r, float &g, float &b) { r = (c >> 16) & 25
 
 // --- text ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// The picture as a list
-// ---------------------------------------------------------------------------
-//
-// White Heron+ keeps no frame. Everything drawn over the land - the heron,
-// rings, lanterns, motes, boats, text - is recorded once a frame, in the
-// game's half-resolution coordinates, and replayed at full resolution with
-// smooth edges into each band of the screen as the band is made. These
-// shadow Raster's drawing calls, so the drawing code records unchanged.
-
-enum : uint8_t { OP_POLY, OP_LINE, OP_ELLIPSE, OP_ELLROT, OP_RECT, OP_RRECT, OP_TEXT };
-struct Op { uint8_t kind, n, a, size; uint16_t c, str; int16_t x0, x1; uint32_t at; }; // x0, x1: the full-resolution columns it may touch
-static const int MAXOPS = 3000, MAXF = 24000, MAXCH = 2048;
-static Op *s_ops = nullptr;
-static float *s_fpool = nullptr;
-static char *s_cpool = nullptr;
-static int s_nOps = 0, s_nF = 0, s_nCh = 0;
-
-static void listReset() { s_nOps = s_nF = s_nCh = 0; }
-static uint8_t s_hardEdges = 0; // 1: polygons keep hard edges (a mesh, whose smoothed edges would show seams)
-
-// A new op with nf numbers, covering half-resolution [xlo, xhi] x [ylo, yhi].
-static float *addOp(uint8_t kind, int nf, uint16_t c, uint8_t a, float xlo, float xhi, float ylo, float yhi) {
-  if (!s_ops || s_nOps >= MAXOPS || s_nF + nf > MAXF) return nullptr;
-  if (yhi < -2 || ylo > FH + 2 || xhi < -2 || xlo > FW + 2) return nullptr;
-  Op &o = s_ops[s_nOps++];
-  o.kind = kind; o.n = 0; o.a = a; o.size = 0; o.c = c; o.str = 0; o.at = (uint32_t)s_nF;
-  o.x0 = (int16_t)clampf(floorf(xlo * 2) - 3, -1000, 1000);
-  o.x1 = (int16_t)clampf(ceilf(xhi * 2) + 3, -1000, 1000);
-  float *f = s_fpool + s_nF;
-  s_nF += nf;
-  return f;
-}
-static void poly(const float *xy, int n, uint16_t c, uint8_t a = 255) {
-  if (n < 3 || n > 16 || !a) return;
-  float lo = xy[1], hi = xy[1], xl = xy[0], xh = xy[0];
-  for (int i = 1; i < n; i++) {
-    lo = fminf(lo, xy[i * 2 + 1]); hi = fmaxf(hi, xy[i * 2 + 1]);
-    xl = fminf(xl, xy[i * 2]); xh = fmaxf(xh, xy[i * 2]);
+// Text goes wherever the picture is being drawn: the half-size frame while
+// a world is made, the full-size screen otherwise (s_txtK screen pixels to a
+// frame pixel), so letters stay sharp instead of being blurred by the upscale.
+static int s_txtK = 1;
+static void glyph(int lx, int ly, unsigned char ch, int size, uint16_t col) {
+  uint16_t *buf = Raster::buffer();
+  const int k = s_txtK, bw = Raster::width(), bh = Raster::height();
+  const int px = size * k;
+  for (int cx = 0; cx < 5; cx++) {
+    uint8_t bits = font[ch * 5 + cx];
+    for (int cy = 0; cy < 8; cy++, bits >>= 1) {
+      if (!(bits & 1)) continue;
+      int x0 = (lx + cx * size) * k, y0 = (ly + cy * size) * k;
+      for (int yy = y0; yy < y0 + px; yy++) {
+        if (yy < 0 || yy >= bh) continue;
+        for (int xx = x0; xx < x0 + px; xx++) if (xx >= 0 && xx < bw) buf[yy * bw + xx] = col;
+      }
+    }
   }
-  float *f = addOp(OP_POLY, n * 2, c, a, xl, xh, lo, hi);
-  if (!f) return;
-  s_ops[s_nOps - 1].n = (uint8_t)n;
-  s_ops[s_nOps - 1].size = s_hardEdges;
-  memcpy(f, xy, sizeof(float) * n * 2);
-}
-static void line(float x0, float y0, float x1, float y1, float w, uint16_t c, uint8_t a = 255) {
-  if (!a) return;
-  float *f = addOp(OP_LINE, 5, c, a, fminf(x0, x1) - w, fmaxf(x0, x1) + w, fminf(y0, y1) - w, fmaxf(y0, y1) + w);
-  if (!f) return;
-  f[0] = x0; f[1] = y0; f[2] = x1; f[3] = y1; f[4] = w;
-}
-static void ellipse(float cx, float cy, float rx, float ry, uint16_t c, uint8_t a = 255) {
-  if (!a) return;
-  float *f = addOp(OP_ELLIPSE, 4, c, a, cx - rx, cx + rx, cy - ry, cy + ry);
-  if (!f) return;
-  f[0] = cx; f[1] = cy; f[2] = rx; f[3] = ry;
-}
-static void circle(float cx, float cy, float r, uint16_t c, uint8_t a = 255) { ellipse(cx, cy, r, r, c, a); }
-static void ellipseRot(float cx, float cy, float rx, float ry, float ang, uint16_t c, uint8_t a = 255) {
-  if (!a) return;
-  float m = fmaxf(rx, ry);
-  float *f = addOp(OP_ELLROT, 5, c, a, cx - m, cx + m, cy - m, cy + m);
-  if (!f) return;
-  f[0] = cx; f[1] = cy; f[2] = rx; f[3] = ry; f[4] = ang;
-}
-static void rect(float x, float y, float w, float h, uint16_t c, uint8_t a = 255) {
-  if (!a || w <= 0 || h <= 0) return;
-  float *f = addOp(OP_RECT, 4, c, a, x, x + w, y, y + h);
-  if (!f) return;
-  f[0] = x; f[1] = y; f[2] = w; f[3] = h;
-}
-static void roundRect(float x, float y, float w, float h, float r, uint16_t c, uint8_t a = 255) {
-  if (!a || w <= 0 || h <= 0) return;
-  float *f = addOp(OP_RRECT, 5, c, a, x, x + w, y, y + h);
-  if (!f) return;
-  f[0] = x; f[1] = y; f[2] = w; f[3] = h; f[4] = r;
 }
 static int textW(const char *s, int size) { return (int)strlen(s) * 6 * size; }
-// Text keeps its string; each band draws the glyph rows that fall in it.
 static void txt(int x, int y, const char *s, int size, uint16_t col, bool shadow = true) {
-  int len = (int)strlen(s);
-  if (!s_cpool || s_nCh + len + 1 > MAXCH) return;
-  float *f = addOp(OP_TEXT, 2, col, 255, (float)x, (float)(x + len * 6 * size + 1), (float)y, (float)(y + 8 * size + 1));
-  if (!f) return;
-  Op &o = s_ops[s_nOps - 1];
-  o.size = (uint8_t)size;
-  o.n = shadow ? 1 : 0;
-  o.str = (uint16_t)s_nCh;
-  f[0] = (float)x; f[1] = (float)y;
-  memcpy(s_cpool + s_nCh, s, len + 1);
-  s_nCh += len + 1;
+  if (shadow)
+    for (int k = 0; s[k]; k++) glyph(x + 1 + k * 6 * size, y + 1, (unsigned char)s[k], size, 0);
+  for (int k = 0; s[k]; k++) glyph(x + k * 6 * size, y, (unsigned char)s[k], size, col);
 }
 static void txtC(int cx, int y, const char *s, int size, uint16_t col, bool shadow = true) { txt(cx - textW(s, size) / 2, y, s, size, col, shadow); }
 static int wrapC(int cx, int y, const char *s, int maxChars, uint16_t col) {
@@ -401,13 +336,13 @@ static float groundAt(float x, float y) {
 static void waitAsync();
 static const char *s_loadTitle = nullptr, *s_loadText = nullptr; // a story card shown while a chapter is made
 
-static bool s_loadingBg = false; // bands show the loading background, not the world
-static void renderBands(bool both);
-
 static void loadingFrame(float p) {
-  if (!s_ops) return;
-  listReset();
-  s_loadingBg = true;
+  waitAsync();
+  target(s_frame, FW, FH);
+  setScale(1);
+  Raster::smooth(false);
+  s_txtK = 1;
+  for (int y = 0; y < FH; y++) for (int x = 0; x < FW; x++) s_frame[y * FW + x] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f);
   if (s_loadTitle) {
     // A chapter: its story to read while the land is made.
     txtC(FW / 2, 10, s_loadTitle, 1, rgb565(242, 164, 40));
@@ -421,8 +356,7 @@ static void loadingFrame(float p) {
     rect(44, 76, FW - 88, 4, rgb(0x2a2a50));
     rect(44, 76, (FW - 88) * p, 4, rgb(0xff8a6a));
   }
-  renderBands(false); // this core only: the other may be making the world
-  s_loadingBg = false;
+  HalfRes::present(s_panel, s_gfx->flipped(), s_frame);
 }
 
 // Texel classes while building: what to colour it as.
@@ -674,7 +608,7 @@ static void makeWorld(int which, int tod) {
   s_tod = (uint8_t)tod;
   s_world = which;
   s_nChim = 0;
-  s_seed = s_benchFix ? 0x2468ACE1u : esp_random() | 1;
+  s_seed = esp_random() | 1;
   s_cls = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *avg = s_avg = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *shadow = s_shadow = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -863,29 +797,6 @@ static void makeWorld(int which, int tod) {
   };
   down(s_map, N, s_mip1);
   down(s_mip1, N / 2, s_mip2);
-  // The highest ground in each 8 x 8 block (water counts at sea level),
-  // rounded up, then widened by a block each way so it also covers the
-  // texels a sample blends and the coarser maps far off. The march skips any
-  // sample whose ray is already above it there, before reading the map.
-  {
-    uint8_t *hm = s_mem->hmax;
-    for (int by = 0; by < 64; by++)
-      for (int bx = 0; bx < 64; bx++) {
-        int m = SEA;
-        for (int y = by * 8; y < by * 8 + 8; y++)
-          for (int x = bx * 8; x < bx * 8 + 8; x++) m = max(m, heightAt(x, y));
-        hm[by * 64 + bx] = (uint8_t)(m < 255 ? m + 1 : 255);
-      }
-    uint8_t tmp[64];
-    for (int by = 0; by < 64; by++) {
-      for (int bx = 0; bx < 64; bx++) tmp[bx] = max(hm[by * 64 + bx], max(hm[by * 64 + ((bx + 63) & 63)], hm[by * 64 + ((bx + 1) & 63)]));
-      memcpy(hm + by * 64, tmp, 64);
-    }
-    for (int bx = 0; bx < 64; bx++) {
-      for (int by = 0; by < 64; by++) tmp[by] = max(hm[by * 64 + bx], max(hm[((by + 63) & 63) * 64 + bx], hm[((by + 1) & 63) * 64 + bx]));
-      for (int by = 0; by < 64; by++) hm[by * 64 + bx] = tmp[by];
-    }
-  }
 }
 
 // Clouds painted on the sky (a band all round, tiling in azimuth) and the
@@ -915,20 +826,6 @@ static void makeSkyTables() {
       float v = 0.55f * fbmP(x / 64.0f, y / 64.0f, 8, 3, 311) + 0.45f * lattice(x, y, 312);
       s_mem->detail[y * 64 + x] = (uint8_t)clampf(128 + (v - 0.5f) * 300, 0, 255);
     }
-  // Relief: the grain's slope lit by the sun (an emboss), plus a little of
-  // the grain itself. Added per pixel at two scales on near ground.
-  {
-    float lx = -cosf(W->sunEl), ly = -0.25f, ll = sqrtf(lx * lx + ly * ly);
-    lx /= ll; ly /= ll;
-    const uint8_t *d = s_mem->detail;
-    for (int y = 0; y < 64; y++)
-      for (int x = 0; x < 64; x++) {
-        float dx = (float)d[y * 64 + ((x + 1) & 63)] - d[y * 64 + ((x + 63) & 63)];
-        float dy = (float)d[((y + 1) & 63) * 64 + x] - d[((y + 63) & 63) * 64 + x];
-        float v = -(dx * lx + dy * ly) * 0.55f + (d[y * 64 + x] - 128) * 0.12f;
-        s_mem->rel[y * 64 + x] = (int8_t)clampf(v, -100, 100);
-      }
-  }
   // Strata: thin and thick bands, each column of the table shifted a little
   // so the layers wander across a face.
   for (int x = 0; x < 64; x++) {
@@ -955,139 +852,122 @@ static float azToX(float az) {
   return FW / 2 + tanf(d) * SCALE;
 }
 
-// ---------------------------------------------------------------------------
-// The sky, as equations
-// ---------------------------------------------------------------------------
-//
-// Each screen column's sky is a function of the row: a three-stop gradient
-// about the horizon (which tilts with the roll), the cloud band read from its
-// texture by the column's azimuth and the row's height above the horizon,
-// the sun's glow along the horizon, and the sun or moon. skyPrepare() works
-// out what each column needs once a frame; skyAt() is the equation itself,
-// evaluated for every sky pixel at full resolution.
-
-static const int SKYOFF = 700, SKYN = 1100; // gradient rows: (row - horizon) + SKYOFF
-static uint16_t *s_skyTab = nullptr;        // SKYN colours, made per world
-static uint16_t s_cloudTab[32];             // cloud shade, underside to lit top
-static uint32_t s_skyFor = 0;               // the world (seed) the tables were made for
-struct SkyCol { int16_t hz; uint8_t cx, glow; };
-static SkyCol s_skyCol[SW];
-static uint16_t s_glowC, s_sunC, s_sunCore, s_moonC, s_moonCore, s_moonDark;
-static float s_sunFX = -9999, s_sunFY = 0; // the sun (or moon), full-resolution pixels
-static int s_sunXi = -9999;                // its column, for a quick test
-struct Star { int16_t x, y; uint8_t a; };
-static Star s_star[90];
-static int s_nStar = 0;
-static int8_t s_wob[SH];   // the water's sideways waver, per screen row
-static uint8_t s_rowA[SH]; // how strongly each row of water reflects
-
-static void buildSkyTab() {
+static void drawSky() {
   float r0, g0, b0, r1, g1, b1;
   unhex(W->skyTop, r0, g0, b0);
   unhex(W->skyHorizon, r1, g1, b1);
+  // Three stops: a deep zenith, the sky's own blue, and a bright band where
+  // the light skims the horizon.
   float zr = r0 * 0.72f, zg = g0 * 0.78f, zb = b0 * 0.9f;
   float br = lerpf(r1, 255, 0.25f), bg = lerpf(g1, 255, 0.25f), bb = lerpf(b1, 255, 0.25f);
   if (s_tod == T_NIGHT) { br = r1; bg = g1; bb = b1; }
-  for (int i = 0; i < SKYN; i++) {
-    float yh = (i - SKYOFF) * 0.5f; // half-resolution rows below the horizon
-    float t = clampf((yh + 110) / 112.0f, 0, 1), r, g, b;
+  for (int y = 0; y < FH; y++) {
+    float t = clampf((y - (s_cam.horizon - 110)) / 112.0f, 0, 1), r, g, b;
     if (t < 0.55f) { float q = t / 0.55f; r = lerpf(zr, r0, q); g = lerpf(zg, g0, q); b = lerpf(zb, b0, q); }
     else if (t < 0.9f) { float q = (t - 0.55f) / 0.35f; q = q * q; r = lerpf(r0, r1, q); g = lerpf(g0, g1, q); b = lerpf(b0, b1, q); }
     else { float q = (t - 0.9f) / 0.1f; r = lerpf(r1, br, q); g = lerpf(g1, bg, q); b = lerpf(b1, bb, q); }
-    s_skyTab[i] = rgb565(r, g, b);
+    uint16_t c = rgb565(r, g, b);
+    uint16_t *row = s_frame + y * FW;
+    for (int x = 0; x < FW; x++) row[x] = c;
   }
-  float cr, cg, cb, sr, sg, sb;
-  unhex(W->cloud, cr, cg, cb);
-  unhex(mixHex(W->skyHorizon, W->shade, 0.35f), sr, sg, sb);
-  for (int k = 0; k < 32; k++) {
-    float q = (k + 0.5f) / 32;
-    s_cloudTab[k] = rgb565(lerpf(sr, cr, q), lerpf(sg, cg, q), lerpf(sb, cb, q));
+  memset(s_depth, 254, FW * FH); // the sky: farthest, and even (odd marks water)
+  // The glow of the sun along the horizon, strongest beneath it.
+  if (s_tod != T_NIGHT) {
+    uint16_t sc = rgb(mixHex(W->sun, 0xffffff, 0.2f));
+    float strength = s_tod == T_DAY ? 0.5f : 1.0f;
+    float sh = tanf(s_cam.roll);
+    for (int i = 0; i < FW; i++) {
+      float d = wrapAng(s_cam.yaw + atanf((i + 0.5f - FW / 2) / SCALE) - W->sunAz);
+      float g = expf(-d * d * 2.5f) * strength;
+      if (g < 0.03f) continue;
+      int hz = (int)(s_cam.horizon + (i + 0.5f - FW / 2) * sh);
+      for (int y = hz - 60 > 0 ? hz - 60 : 0; y < hz && y < FH; y++) {
+        float w = (1 - (hz - y) / 60.0f);
+        uint16_t &p = s_frame[y * FW + i];
+        p = blend(p, sc, (uint8_t)(150 * g * w * w));
+      }
+    }
   }
-  s_glowC = rgb(mixHex(W->sun, 0xffffff, 0.2f));
-  s_sunC = rgb(W->sun);
-  s_sunCore = rgb(mixHex(W->sun, 0xffffff, 0.7f));
-  s_moonC = rgb(W->sun);
-  s_moonCore = rgb(0xf4f6ff);
-  s_moonDark = rgb(0xd8dcf0);
-}
-
-static void skyPrepare() {
-  if (s_skyFor != s_seed) { buildSkyTab(); s_skyFor = s_seed; }
-  const float shear = tanf(s_cam.roll);
-  const bool night = s_tod == T_NIGHT;
-  const float strength = night ? 0 : s_tod == T_DAY ? 0.5f : 1.0f;
-  static float colAng[SW]; // each column's angle from the view's centre (fixed)
-  static bool angDone = false;
-  if (!angDone) {
-    for (int X = 0; X < SW; X++) colAng[X] = atanf(((X + 0.5f) * 0.5f - FW / 2) / SCALE);
-    angDone = true;
-  }
-  for (int X = 0; X < SW; X++) {
-    float hx = (X + 0.5f) * 0.5f - FW / 2; // half-resolution offset from the centre
-    float a = colAng[X];
-    SkyCol &q = s_skyCol[X];
-    q.hz = (int16_t)((s_cam.horizon + hx * shear) * 2);
-    float az = s_cam.yaw + a + s_t * 0.004f;
-    q.cx = (uint8_t)(((int)(az / (2 * PI_F) * CW * 3 + 100000 * CW)) % CW);
-    float d = wrapAng(s_cam.yaw + a - W->sunAz);
-    float g = expf(-d * d * 2.5f) * strength;
-    q.glow = (uint8_t)(g < 0.03f ? 0 : 170 * g); // over 2^14 rather than 120^2
-  }
-  // The sun (or moon).
-  float sx = azToX(W->sunAz);
-  s_sunCol = -100;
-  s_sunX = -1000;
-  s_sunFX = -9999;
-  s_sunXi = -9999;
-  if (sx > -50 && sx < FW + 50) {
-    float sy = s_cam.horizon - tanf(W->sunEl) * SCALE + (sx - FW / 2) * shear;
-    s_sunCol = (int)sx;
-    s_sunX = sx; s_sunY = sy;
-    s_sunFX = sx * 2; s_sunFY = sy * 2;
-    s_sunXi = (int)s_sunFX;
-  }
+  float shearS = tanf(s_cam.roll);
   // Stars at night: fixed in azimuth and elevation, twinkling.
-  s_nStar = 0;
-  if (night)
+  if (s_tod == T_NIGHT)
     for (int k = 0; k < 90; k++) {
       uint32_t h = (uint32_t)k * 2654435761u;
       float az = (h & 0xffff) / 65536.0f * 2 * PI_F, el = 0.04f + ((h >> 16) & 0x3ff) / 1024.0f * 0.9f;
       float x = azToX(az);
       if (x < 0 || x >= FW) continue;
-      float y = s_cam.horizon - tanf(el) * SCALE + (x - FW / 2) * shear;
+      float y = s_cam.horizon - tanf(el) * SCALE + (x - FW / 2) * shearS;
       if (y < 0 || y >= FH) continue;
       float tw = 0.55f + 0.45f * sinf(s_t * (2 + (k & 3)) + k);
-      s_star[s_nStar++] = {(int16_t)(x * 2), (int16_t)(y * 2), (uint8_t)(255 * tw * (k % 5 == 0 ? 1 : 0.6f))};
+      uint16_t &p = s_frame[(int)y * FW + (int)x];
+      p = blend(p, 0xffff, (uint8_t)(255 * tw * (k % 5 == 0 ? 1 : 0.6f)));
     }
-  // Water: its waver and how strongly each row reflects (Fresnel-ish).
-  const int base = (int)(W->reflect * 255);
-  for (int r = 0; r < SH; r++) {
-    float y = r * 0.5f;
-    s_wob[r] = (int8_t)(sinf(y * 1.3f + s_t * 3.1f) * W->ripple * 4.4f);
-    float depthK = clampf(1 - (y - s_cam.horizon) / (FH - s_cam.horizon + 1) * 0.55f, 0.35f, 1);
-    int a = (int)(base * depthK);
-    s_rowA[r] = (uint8_t)(a > 255 ? 255 : a);
+  // The sun (or the moon), soft through the haze.
+  float sx = azToX(W->sunAz);
+  s_sunCol = -100;
+  s_sunX = -1000;
+  if (sx > -50 && sx < FW + 50) {
+    float sy = s_cam.horizon - tanf(W->sunEl) * SCALE + (sx - FW / 2) * shearS;
+    s_sunCol = (int)sx;
+    s_sunX = sx; s_sunY = sy;
+    uint16_t sc = rgb(W->sun);
+    if (s_tod == T_NIGHT) {
+      circle(sx, sy, 22, sc, 18);
+      circle(sx, sy, 9, sc, 40);
+      circle(sx, sy, 5, rgb(0xf4f6ff));
+      circle(sx + 1.6f, sy - 1, 4, rgb(0xd8dcf0)); // its shadowed side
+    } else {
+      // Rays fanning from a low sun, turning slowly.
+      if (W->sunEl < 0.4f)
+        for (int k = 0; k < 7; k++) {
+          float a = k * 0.9f + s_t * 0.05f + sinf(s_t * 0.3f + k) * 0.08f, w = 0.05f + 0.03f * sinf(k * 2.1f);
+          float L = 150;
+          float tri[6] = {sx, sy, sx + cosf(a - w) * L, sy + sinf(a - w) * L, sx + cosf(a + w) * L, sy + sinf(a + w) * L};
+          poly(tri, 3, sc, 16);
+        }
+      circle(sx, sy, 44, sc, 22);
+      circle(sx, sy, 24, sc, 36);
+      circle(sx, sy, 12, sc, 80);
+      circle(sx, sy, 6, rgb(mixHex(W->sun, 0xffffff, 0.7f)));
+    }
+  }
+  // The cloud band: each column's azimuth picks the texture's x, the height
+  // above the tilted horizon its y; lit on top, shaded beneath.
+  float cr, cg, cb, sr, sg, sb;
+  unhex(W->cloud, cr, cg, cb);
+  unhex(mixHex(W->skyHorizon, W->shade, 0.35f), sr, sg, sb);
+  float shear = tanf(s_cam.roll);
+  for (int i = 0; i < FW; i++) {
+    float az = s_cam.yaw + atanf((i + 0.5f - FW / 2) / SCALE) + s_t * 0.004f;
+    int cx = ((int)(az / (2 * PI_F) * CW * 3 + 100000 * CW)) % CW;
+    float hz = s_cam.horizon + (i + 0.5f - FW / 2) * shear;
+    for (int y = (int)fmaxf(0, hz - 70); y < (int)fminf(FH, hz - 2); y++) {
+      int cy = (int)((hz - y) * 0.56f);
+      if (cy >= CH) continue;
+      int a = s_clouds[cy * CW + cx];
+      if (a < 8) continue;
+      int a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + cx] : 0; // more cloud above: the underside
+      float k = clampf(0.62f + (a - a2) / 140.0f, 0.15f, 1);
+      uint16_t col = rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k));
+      uint16_t &p = s_frame[y * FW + i];
+      p = blend(p, col, (uint8_t)(a * 0.95f));
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// The land, as strip equations
+// The terrain: a heightmap ray-caster
 // ---------------------------------------------------------------------------
 //
-// The rays march as before - all screen columns stepping out together,
-// depth by depth, reading the map - but draw nothing. Each visible step
-// becomes a knot: where the ground's top edge sits on the screen (exact, in
-// 1/16 of a full-resolution row), its colour (lit, fogged, rippled), its
-// place in the world and its distance. A column is then a piecewise-linear
-// equation of the row: between knot k and the nearer knot below it the
-// colour fades from one to the other; above the farthest knot is the sky.
-//
-// Every column steps through the same depths, so knot s of one column and
-// knot s of the next are neighbours on the same ground. The 456 screen
-// columns are made from the 228 rays: the even ones are a ray's own knots,
-// the odd ones merge their two neighbours step by step - midway in place,
-// colour and world - so the land is drawn at full resolution without
-// marching a ray more.
+// All screen columns advance together, depth by depth: at distance z the
+// rays cross the map along one line, L = C + f z -/+ r z tanF, so
+// neighbouring columns read neighbouring texels. A texel at height h lands
+// at y = horizon + roll shear + (camera height - h) SCALE / z and fills its
+// column down to what nearer ground already covered (a y-buffer). Close up
+// four texels are blended; each span shades from its own colour to the
+// nearer sample's below it. Air: haze F = 1 - exp(-k z / zfar) toward the
+// world's haze colour, plus mist that lies low, m = mist e^{-(h - sea)/16}
+// growing with distance. Water marks its pixels for the reflections.
 
 static uint32_t s_frameNo = 0;
 
@@ -1104,251 +984,127 @@ static TerrainFrame s_tf;
 // with one multiply: x = (c | c << 16) & 0x07E0F81F.
 static inline uint32_t spread(uint32_t c) { c &= 0xffff; return (c | (c << 16)) & 0x07E0F81F; }
 static inline uint32_t lerpSpread(uint32_t a, uint32_t b, uint32_t w) { return ((a * (32 - w) + b * w) >> 5) & 0x07E0F81F; }
-static inline uint16_t unspread(uint32_t x) { return (uint16_t)(x | (x >> 16)); }
-// a -> b by t/255, all three channels in one multiply.
-static inline uint16_t mix565(uint16_t a, uint16_t b, int t) { return unspread(lerpSpread(spread(a), spread(b), (uint32_t)(t + 4) >> 3)); }
 
-// A knot: y in 1/16 full-resolution rows; u, v the world place in 1/16
-// units (wrapping); z the distance, 0-255 over the draw distance; wt the
-// top of the stretch of water it belongs to (for the reflections).
-struct alignas(4) Knot { int16_t y, wt; uint16_t c, u, v; uint8_t z, fl; uint16_t step, pad; }; // a column's, in fast memory: 16 bytes, copied as four words (u, v: low 8 bits, see RKnot)
-static const int MAXK = 96;
-// A ray's knot as the march leaves it (in PSRAM, so small: 8 bytes, the
-// columns' knots are made from these in fast memory): z's low bit marks
-// water; u, v keep only the low 8 bits of the world place (1/16 units),
-// all the relief reads; st the march step.
-struct alignas(4) RKnot { int16_t y; uint16_t c; uint8_t u, v, z, st; };
-static RKnot *s_ray = nullptr; // per ray, nearest first
-static uint8_t *s_rayN = nullptr;
-static const int KF_WATER = 1;
-
-// March rays [i0, i1) into knots (the things in the air are hidden by them
-// too, see visibleAt). Fixed point throughout: positions in 1/256 texel,
-// heights in 1/256 unit.
-// The march's depths are the same every frame: per step its distance, the
-// map level read, the screen scale and the fog, mist and water tints and
-// depth byte, made once per world (powf and expf per step per frame cost
-// both cores ~3% of a frame).
-struct StepK { float z, dh, hk; uint8_t fa, wa, zb, lvl; uint16_t mz; };
-static const int MAXSTEP = 400;
-static StepK s_stepK[MAXSTEP];
-static int s_nStep = 0, s_lvlAt[4]; // steps; where each map level's steps begin
-static float s_stepFog = -1;
-static void makeStepTable() {
-  if (s_stepFog == W->fogDensity) return;
-  s_stepFog = W->fogDensity;
-  float z = 1.4f, dz = 0.42f;
-  int st = 0;
-  s_lvlAt[0] = 0;
-  s_lvlAt[1] = s_lvlAt[2] = -1;
-  for (; st < MAXSTEP && z < ZFAR; st++) {
-    const float zf = z / ZFAR;
-    StepK &K = s_stepK[st];
-    K.z = z;
-    K.dh = z * 256 / SCALE;          // world height per screen row, 1/256 units
-    K.hk = SCALE / z / 256;          // screen rows per 1/256 unit of height
-    K.lvl = z > 250 ? 2 : z > 105 ? 1 : 0;
-    if (K.lvl && s_lvlAt[K.lvl] < 0) s_lvlAt[K.lvl] = st;
-    K.fa = (uint8_t)(int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
-    K.mz = (uint16_t)(int)(256 * powf(zf, 1.25f));
-    K.wa = (uint8_t)(40 + (int)(150 * zf));
-    K.zb = (uint8_t)(zf * 255);
-    z += dz;
-    dz *= z < 80 ? 1.018f : 1.022f;
-  }
-  s_nStep = st;
-  if (s_lvlAt[2] < 0) s_lvlAt[2] = st;
-  if (s_lvlAt[1] < 0) s_lvlAt[1] = s_lvlAt[2];
-  s_lvlAt[3] = st;
-}
-
-static int s_topH = 255; // the highest ground in the world, whole units (from hmax)
-
-// Per frame, for the march: the camera in each map level's fixed point.
-struct MarchFrame { float camH256; int topH; int32_t bx[3], by[3]; };
-static MarchFrame s_mf;
-
-// A visible sample becomes a knot: its colour (bilinear from the four
-// texels, cloud shadow, water tint, ripples, foam and glints, mist, fog),
-// its place and distance.
-IRAM_ATTR static NOINL void shadeKnot(RKnot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
-  const TerrainFrame &T = s_tf;
-  const StepK &SK = s_stepK[st];
-  const bool water = hf < (SEA << 8);
-  const int fa = SK.fa, mz = SK.mz, wa = SK.wa;
-  uint32_t u5 = u >> 3, v5 = v >> 3;
-  uint32_t cs = lerpSpread(lerpSpread(spread(m[0]), spread(m[1]), u5), lerpSpread(spread(m[2]), spread(m[3]), u5), v5);
-  int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
-  int cshd = s_mem->cshadow[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
-  if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
-  if (water) {
-    R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
-    int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
-    int rp = rp0 * T.ripAmp >> 4;
-    R += rp >> 5; G += rp >> 4; B += rp >> 5;
-    int dd = (SEA << 8) - hf;
-    if (SK.lvl == 0 && dd < 900) {
-      int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
-      int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
-      if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
-    }
-    if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
-  }
-  int hm = (hf >> 8) - SEA;
-  int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
-  R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
-  R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
-  R = R < 0 ? 0 : R > 31 ? 31 : R;
-  G = G < 0 ? 0 : G > 63 ? 63 : G;
-  B = B < 0 ? 0 : B > 31 ? 31 : B;
-  float y16 = topF * 32;
-  K.y = (int16_t)(y16 < -30000 ? -30000 : y16);
-  K.c = (uint16_t)((R << 11) | (G << 5) | B);
-  K.u = (uint8_t)(ku >> 4);
-  K.v = (uint8_t)(kv >> 4);
-  K.z = (uint8_t)((SK.zb & 0xFE) | (water ? 1 : 0));
-  K.st = (uint8_t)st;
-}
-
-// One depth step of the march for every other ray from A.i0, reading map
-// level L: each sample the rays reach either is hidden, or becomes a knot.
-// Returns how many rays are still open.
-struct StepArgs { int32_t px, py, dpx, dpy; float dh, camOff, hk, camH256; int st, i0; int16_t *ybuf; const float *hcol; };
-template <int L>
-IRAM_ATTR static NOINL int marchStep(const StepArgs &A) {
-  const uint32_t *map = L == 2 ? s_mip2 : L == 1 ? s_mip1 : s_map;
-  const int lm = (N >> L) - 1, lsh = 9 - L;
-  const uint8_t *hmax = s_mem->hmax;
-  int16_t *ybuf = A.ybuf;
-  const float *hcol = A.hcol;
-  int32_t px = A.px, py = A.py;
-  int open = 0;
-  for (int i = A.i0; i < FW; i += 2, px += A.dpx, py += A.dpy) {
-    const int yb = ybuf[i];
-    if (yb <= 0) continue;
-    open++;
-    const int jx = px >> 8, jy = py >> 8;
-    // To show at row yb the ground must stand above the ray there; if even
-    // the highest ground in this block can't, skip the sample.
-    const int need = (int)(A.camH256 - (yb - hcol[i]) * A.dh);
-    const int blk = ((((jy << L) >> 3) & 63) << 6) | (((jx << L) >> 3) & 63);
-    if ((int)hmax[blk] << 8 <= need) {
-      // Above the horizon the ground needed only rises with distance: past
-      // the highest in the world, the ray is done.
-      if (need > s_mf.topH && yb < hcol[i]) ybuf[i] = 0;
-      continue;
-    }
-    const int u = px & 255, v = py & 255;
-    const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
-    uint32_t m[4] = {r0[jx & lm], r0[(jx + 1) & lm], r1[jx & lm], r1[(jx + 1) & lm]};
-    int h00 = ((m[0] >> 8) & 0xff00) | (m[0] >> 24), h10 = ((m[1] >> 8) & 0xff00) | (m[1] >> 24);
-    int h01 = ((m[2] >> 8) & 0xff00) | (m[2] >> 24), h11 = ((m[3] >> 8) & 0xff00) | (m[3] >> 24);
-    int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
-    int hf = ha + (((hb - ha) * v) >> 8);
-    const float topF = hcol[i] + A.camOff - (hf < (SEA << 8) ? (SEA << 8) : hf) * A.hk; // exact, in half-resolution rows
-    int top = (int)topF;
-    if (top >= yb) continue;
-    if (top < 0) top = 0;
-    const int n = s_rayN[i];
-    if (n < MAXK) {
-      shadeKnot(s_ray[i * MAXK + n], m, u, v, hf, jx << L, jy << L, i, A.st, topF, px << L, py << L);
-      s_rayN[i] = (uint8_t)(n + 1);
-    }
-    ybuf[i] = (int16_t)top;
-  }
-  return open;
-}
-
-// March every other ray from i0 into knots (the things in the air are
-// hidden by them too, see visibleAt): all its rays step out together, depth
-// by depth, so neighbouring rays read neighbouring texels. Fixed point:
-// positions in 1/256 texel, heights in 1/256 unit.
-IRAM_ATTR static void marchCols(int i0) {
+// Ray-cast screen columns [i0, i1). Fixed point throughout: positions in
+// 1/256 texel, heights in 1/256 unit, colours blended spread.
+static void drawTerrainCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
-  int16_t ybuf[FW];
+  const uint8_t *csh = s_mem->cshadow, *strata = s_mem->strata, *detail = s_mem->detail;
+  int16_t ybuf[FW], pR[FW], pG[FW], pB[FW];
+  int32_t pH[FW]; // the last sample's height in each column, to tell a cliff from a slope
   float hcol[FW];
-  for (int i = i0; i < FW; i += 2) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
+  for (int i = i0; i < i1; i++) { ybuf[i] = FH; pR[i] = -1; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
   const float OFF = 65536.0f;
-  StepArgs A;
-  A.ybuf = ybuf; A.hcol = hcol; A.i0 = i0; A.camH256 = s_mf.camH256;
-  int open = 1;
-  for (int st = 0; st < s_nStep && open > 0; st++) {
-    const StepK &SK = s_stepK[st];
-    const float z = SK.z, invz = SCALE / z, half = z * TANF;
+  float z = 1.4f, dz = 0.42f;
+  int open = i1 - i0;
+  while (z < ZFAR && open > 0) {
+    const float invz = SCALE / z, half = z * TANF;
     const float lx0 = c.x + T.fx * z - T.rx * half + OFF, ly0 = c.y + T.fy * z - T.ry * half + OFF;
     const float stx = T.rx * 2 * half / FW, sty = T.ry * 2 * half / FW;
-    const int lvl = SK.lvl;
-    A.px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl));
-    A.py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
-    A.dpx = (int32_t)(stx * (256 >> lvl)) * 2;
-    A.dpy = (int32_t)(sty * (256 >> lvl)) * 2;
-    A.camOff = c.h * invz;
-    A.hk = invz / 256;
-    A.dh = SK.dh;
-    A.st = st;
-    open = lvl == 0 ? marchStep<0>(A) : lvl == 1 ? marchStep<1>(A) : marchStep<2>(A);
-  }
-}
-
-// Screen column X from the rays' knots, farthest first, into out: an even
-// column is its ray's own knots (each already above everything nearer); an
-// odd one merges its two neighbours step by step, keeping a knot only where
-// it shows above everything nearer. Each stretch of water is marked with
-// its top. Made as the column is drawn, in fast memory, and never stored.
-IRAM_ATTR static int makeCol(int X, Knot *out, RKnot *rt) {
-  const int i = X >> 1;
-  const RKnot *A = s_ray + i * MAXK, *src = A;
-  const int na = s_rayN[i];
-  int m = na;
-  if ((X & 1) && i + 1 < FW) {
-    // Midway between ray i and ray i + 1, step by step, nearest first,
-    // keeping a knot only above everything nearer.
-    const RKnot *B = A + MAXK;
-    const int nb = s_rayN[i + 1];
-    int ia = 0, ib = 0, n = 0, ybuf = 32767;
-    while (ia < na || ib < nb) {
-      RKnot q;
-      if (ib >= nb || (ia < na && A[ia].st < B[ib].st)) q = A[ia++];
-      else if (ia >= na || B[ib].st < A[ia].st) q = B[ib++];
-      else {
-        const RKnot a = A[ia++], b = B[ib++];
-        q.y = (int16_t)((a.y + b.y) >> 1);
-        q.c = (uint16_t)(((a.c & 0xF7DE) >> 1) + ((b.c & 0xF7DE) >> 1));
-        q.u = (uint8_t)(a.u + ((int8_t)(b.u - a.u) >> 1));
-        q.v = (uint8_t)(a.v + ((int8_t)(b.v - a.v) >> 1));
-        q.z = (uint8_t)((((a.z & 0xFE) + (b.z & 0xFE)) >> 1 & 0xFE) | (a.z & b.z & 1));
-        q.st = a.st;
+    const int lvl = z > 250 ? 2 : z > 105 ? 1 : 0;
+    const uint32_t *map = lvl == 2 ? s_mip2 : lvl == 1 ? s_mip1 : s_map;
+    const int lm = (N >> lvl) - 1, lsh = 9 - lvl; // row shift: width = 2^lsh
+    // Texel coordinates at this level, in 1/256 of a texel.
+    int32_t px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl)), py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
+    const int32_t dpx = (int32_t)(stx * (256 >> lvl)), dpy = (int32_t)(sty * (256 >> lvl));
+    const float zf = z / ZFAR;
+    const int fa = (int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
+    const int mz = (int)(256 * powf(zf, 1.25f));
+    const int dhRow = (int)(z * 256 / SCALE); // world height per screen row, 1/256 units
+    const int cliffDh = (int)(dz * 1.4f * 256); // rises faster than this per step: a face
+    const int detAmt = z < 80 ? (int)(70 * (1 - z / 80)) : 0;
+    const int wa = 40 + (int)(150 * zf);
+    const uint8_t db = (uint8_t)(zf * 250) & 0xFE; // even; odd marks water
+    const float camOff = c.h * invz, hk = invz / 256;
+    open = 0;
+    for (int i = i0; i < i1; i++, px += dpx, py += dpy) {
+      int yb = ybuf[i];
+      if (yb <= 0) continue;
+      open++;
+      int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
+      const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
+      uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
+      // Heights in 1/256 units: whole part and fraction (see making a world).
+      int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
+      int h01 = ((m01 >> 8) & 0xff00) | (m01 >> 24), h11 = ((m11 >> 8) & 0xff00) | (m11 >> 24);
+      int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
+      int hf = ha + (((hb - ha) * v) >> 8);
+      uint32_t u5 = u >> 3, v5 = v >> 3;
+      uint32_t cs = lerpSpread(lerpSpread(spread(m00), spread(m10), u5), lerpSpread(spread(m01), spread(m11), u5), v5);
+      int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
+      bool water = hf < (SEA << 8);
+      int top = (int)(hcol[i] + camOff - (water ? (SEA << 8) : hf) * hk);
+      if (top >= yb) continue;
+      if (top < 0) top = 0;
+      int wx = jx << lvl, wy = jy << lvl; // level-0 texel, for ripples and glints
+      // Cloud shadows drift over land and water alike.
+      int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
+      if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
+      if (detAmt && !water) {
+        int k = 256 + (((int)detail[((py >> 6) & 63) * 64 + ((px >> 6) & 63)] - 128) * detAmt >> 7);
+        R = R * k >> 8; G = G * k >> 8; B = B * k >> 8;
       }
-      if (q.y < ybuf) { ybuf = q.y; rt[n++] = q; }
+      if (water) {
+        R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
+        int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
+        int rp = rp0 * T.ripAmp >> 4;
+        R += rp >> 5; G += rp >> 4; B += rp >> 5;
+        // Foam on the shallows, breaking in slow waves toward the shore.
+        int dd = (SEA << 8) - hf;
+        if (lvl == 0 && dd < 900) {
+          int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
+          int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
+          if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
+        }
+        if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
+      }
+      int hm = (hf >> 8) - SEA;
+      int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
+      R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
+      R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
+      R = R < 0 ? 0 : R > 31 ? 31 : R;
+      G = G < 0 ? 0 : G > 63 ? 63 : G;
+      B = B < 0 ? 0 : B > 31 ? 31 : B;
+      uint16_t *p = s_frame + top * FW + i;
+      uint8_t *d = s_depth + top * FW + i;
+      int n = yb - top;
+      uint8_t dw = water ? db | 1 : db;
+      if (pR[i] < 0 || n < 2 || water) {
+        uint16_t col = (uint16_t)((R << 11) | (G << 5) | B);
+        for (int y = 0; y < n; y++, p += FW, d += FW) { *p = col; *d = dw; }
+      } else {
+        // Shade down the span to the nearer sample below: cliffs read as
+        // surfaces, not stretched stripes.
+        int r8 = R << 8, g8 = G << 8, b8 = B << 8;
+        int dr = ((pR[i] << 8) - r8) / n, dg = ((pG[i] << 8) - g8) / n, dbb = ((pB[i] << 8) - b8) / n;
+        if (n >= 3 && lvl < 2 && hf - pH[i] > cliffDh) {
+          // A steep face: rock strata by world height, and darker toward its
+          // foot, where less sky reaches it.
+          const uint8_t *st = strata + (((wx + wy * 3) >> 2) & 63);
+          int hr = hf, foot = n >= 6 ? (70 << 8) / n : 0, fk = 0;
+          int amt = 80 - (fa >> 2);
+          for (int y = 0; y < n; y++, p += FW, d += FW, r8 += dr, g8 += dg, b8 += dbb, hr -= dhRow, fk += foot) {
+            int k = 256 + (((int)st[((hr >> 7) & 63) << 6] - 128) * amt >> 7) - (fk >> 8);
+            int rr = ((r8 >> 8) * k) >> 8, gg = ((g8 >> 8) * k) >> 8, bb = ((b8 >> 8) * k) >> 8;
+            *p = (uint16_t)(((rr > 31 ? 31 : rr) << 11) | ((gg > 63 ? 63 : gg) << 5) | (bb > 31 ? 31 : bb));
+            *d = dw;
+          }
+        } else {
+          for (int y = 0; y < n; y++, p += FW, d += FW, r8 += dr, g8 += dg, b8 += dbb) {
+            *p = (uint16_t)(((r8 >> 8) << 11) | ((g8 >> 8) << 5) | (b8 >> 8));
+            *d = dw;
+          }
+        }
+      }
+      pR[i] = R; pG[i] = G; pB[i] = B; pH[i] = hf;
+      ybuf[i] = top;
     }
-    src = rt;
-    m = n > MAXK ? MAXK : n;
+    z += dz;
+    dz *= z < 80 ? 1.018f : 1.022f; // far off, texels are under a pixel: bigger steps
   }
-  // Farthest first; each stretch of water marked with its top.
-  int16_t wt = 0;
-  bool wasWater = false;
-  for (int k = 0; k < m; k++) {
-    const RKnot q = src[m - 1 - k];
-    const bool w = q.z & 1;
-    if (w && !wasWater) wt = q.y;
-    Knot &o = out[k];
-    o.y = q.y;
-    o.wt = w ? wt : 0;
-    o.c = q.c;
-    o.u = q.u;
-    o.v = q.v;
-    o.z = q.z & 0xFE;
-    o.fl = w ? KF_WATER : 0;
-    wasWater = w;
-  }
-  return m;
 }
 
-static void marchJob(int a, int b) {
-  if (a == 0 && b == FW) { marchCols(0); marchCols(1); } // one core
-  else marchCols(a == 0 ? 0 : 1);
-}
 
 static void drawTerrain() {
   TerrainFrame &T = s_tf;
@@ -1367,713 +1123,40 @@ static void drawTerrain() {
   T.ripAmp = (int)(W->ripple * 16);
   T.co = (int)(s_t * 5); T.co2 = (int)(s_t * 2.2f);
   T.foamPh = (int)(s_t * 14);
-  makeStepTable();
-  {
-    int m = 0;
-    for (int b = 0; b < 64 * 64; b++) m = s_mem->hmax[b] > m ? s_mem->hmax[b] : m;
-    s_topH = m;
-  }
-  s_mf.camH256 = s_cam.h * 256;
-  s_mf.topH = s_topH << 8;
-  parallel(marchJob, FW);
+  parallel(drawTerrainCols, FW);
 }
 
-// ---------------------------------------------------------------------------
-// Evaluating the equations, a pixel at a time
-// ---------------------------------------------------------------------------
+static inline bool isWater(int y, int i) { return s_depth[y * FW + i] & 1; }
 
-// Fine relief on near ground: the grain lit by the sun at two scales (a
-// quarter unit and a sixteenth), fading out with distance before it could
-// shimmer. u, v: the world place in 1/16 units; z: distance 0-255.
-static const int DETZ = 56;
-// The sky at full-resolution pixel (X, r); r may be above the screen.
-static inline uint16_t skyAt(int X, int r) {
-  const SkyCol &q = s_skyCol[X];
-  int d = r - q.hz, i = d + SKYOFF;
-  uint16_t p = s_skyTab[i < 0 ? 0 : i >= SKYN ? SKYN - 1 : i];
-  int up = -d; // rows above the horizon
-  if (up > 4 && up < 140) { // the cloud band, lit on top, shaded beneath
-    int cy = (up * 9) >> 5;
-    if (cy < CH) {
-      int a = s_clouds[cy * CW + q.cx];
-      if (a >= 8) {
-        int a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + q.cx] : 0;
-        int k = 158 + (((a - a2) * 117) >> 6); // 0.62 + (a - a2) / 140, in 1/256
-        k = k < 38 ? 38 : k > 255 ? 255 : k;
-        p = mix565(p, s_cloudTab[k >> 3], (a * 243) >> 8);
-      }
+// Reflections, in screen space: a water pixel shows the pixel as far above
+// the top of its stretch of water as it is below it - the far shore, the
+// mountains and the sky, mirrored - wavering with the ripples, stronger
+// toward the distance (Fresnel), darkened a touch.
+static void drawReflections() {
+  static int8_t wob[FH];
+  static uint8_t rowA[FH]; // how strongly each row reflects (all the float work, once per row)
+  const int base = (int)(W->reflect * 255);
+  for (int y = 0; y < FH; y++) {
+    wob[y] = (int8_t)(sinf(y * 1.3f + s_t * 3.1f) * W->ripple * 2.2f);
+    float depthK = clampf(1 - (y - s_cam.horizon) / (FH - s_cam.horizon + 1) * 0.55f, 0.35f, 1);
+    int a = (int)(base * depthK);
+    rowA[y] = (uint8_t)(a > 255 ? 255 : a);
+  }
+  for (int i = 0; i < FW; i++) {
+    int top = -1;
+    for (int y = 0; y < FH; y++) {
+      if (!isWater(y, i)) { top = -1; continue; }
+      if (top < 0) top = y;
+      int src = 2 * top - y - 1;
+      if (src < 0) src = 0;
+      int sx = i + wob[y];
+      sx = sx < 0 ? 0 : sx >= FW ? FW - 1 : sx;
+      uint16_t s = s_frame[src * FW + sx];
+      uint16_t dark = (uint16_t)((((s >> 11) * 7 >> 3) << 11) | ((((s >> 5) & 63) * 7 >> 3) << 5) | ((s & 31) * 7 >> 3));
+      uint16_t &p = s_frame[y * FW + i];
+      p = blend(p, dark, rowA[y]);
     }
   }
-  if (q.glow && up >= 0 && up < 120) { int w = 120 - up; p = mix565(p, s_glowC, (q.glow * w * w) >> 14); }
-  int dxi = X - s_sunXi;
-  if (dxi > -89 && dxi < 89) {
-    float dx = X + 0.5f - s_sunFX, dy = r + 0.5f - s_sunFY;
-    if (dy > -88 && dy < 88) {
-      float d2 = dx * dx + dy * dy;
-      if (s_tod != T_NIGHT) {
-        if (d2 < 88 * 88) p = mix565(p, s_sunC, 22);
-        if (d2 < 48 * 48) p = mix565(p, s_sunC, 36);
-        if (d2 < 24 * 24) p = mix565(p, s_sunC, 80);
-        if (d2 < 12 * 12) p = s_sunCore;
-      } else {
-        if (d2 < 44 * 44) p = mix565(p, s_moonC, 18);
-        if (d2 < 18 * 18) p = mix565(p, s_moonC, 40);
-        if (d2 < 10 * 10) p = s_moonCore;
-        float ex = dx - 3.2f, ey = dy + 2;
-        if (ex * ex + ey * ey < 8 * 8) p = s_moonDark; // its shadowed side
-      }
-    }
-  }
-  return p;
-}
-
-static inline uint16_t relief(uint16_t c, int u, int v, int z) {
-  if (z >= DETZ) return c;
-  const int8_t *rel = s_mem->rel;
-  int d = rel[((v >> 2) & 63) * 64 + ((u >> 2) & 63)] + (rel[(v & 63) * 64 + (u & 63)] >> 1);
-  int k = 256 + d * (DETZ - z) / DETZ;
-  int R = ((c >> 11) * k) >> 8, G = (((c >> 5) & 63) * k) >> 8, B = ((c & 31) * k) >> 8;
-  return (uint16_t)(((R > 31 ? 31 : R) << 11) | ((G > 63 ? 63 : G) << 5) | (B > 31 ? 31 : B));
-}
-
-// The last knot at or above y16 in a column (-1: the sky).
-static inline int knotAt(const Knot *C, int n, int y16) {
-  int lo = 0, hi = n - 1, k = -1;
-  while (lo <= hi) {
-    int m = (lo + hi) >> 1;
-    if (C[m].y <= y16) { k = m; lo = m + 1; } else hi = m - 1;
-  }
-  return k;
-}
-
-// The reflection water shows at row r of a column: the column itself at
-// the mirror row above the water's top (wt, 1/16 rows), the row wavering a
-// little - the shore, the mountains, the sky - darkened a touch. A column
-// is made from the top down, so that row is already in col (above the
-// screen it is the sky).
-static NOINL uint16_t skyAbove(int X, int r) { return skyAt(X, r); } // (rare: kept out of the water loop)
-static inline uint16_t mirrorAt(const uint16_t *col, int X, int wt, int r) {
-  int mr = (2 * wt - (r * 16 + 8) + s_wob[r] * 4) >> 4;
-  if (mr >= r) mr = r - 1;
-  uint16_t sc = mr >= 0 ? col[mr] : skyAbove(X, mr);
-  return (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
-}
-
-// The land at y16 (row r), in the span of knot k.
-static inline uint16_t landAt(const Knot *C, int k, int n, int y16, int X, int r, const uint16_t *col) {
-  const Knot &a = C[k];
-  if (k + 1 >= n) return a.fl & KF_WATER ? mix565(a.c, mirrorAt(col, X, a.wt, r), s_rowA[r]) : relief(a.c, a.u, a.v, a.z);
-  const Knot &b = C[k + 1];
-  int span = b.y - a.y;
-  int t = span > 0 ? (y16 - a.y) * 256 / span : 0;
-  t = t < 0 ? 0 : t > 256 ? 256 : t;
-  uint16_t c = unspread(lerpSpread(spread(a.c), spread(b.c), t >> 3));
-  if (a.fl & KF_WATER) return mix565(c, mirrorAt(col, X, a.wt, r), s_rowA[r]);
-  int u = a.u + (((int8_t)(b.u - a.u) * t) >> 8), v = a.v + (((int8_t)(b.v - a.v) * t) >> 8);
-  int z = a.z + (((b.z - a.z) * t) >> 8);
-  return relief(c, u, v, z);
-}
-
-// ---------------------------------------------------------------------------
-// Bands
-// ---------------------------------------------------------------------------
-//
-// The panel is portrait: a screen column is one of its rows. So the screen
-// is made BW columns at a time, straight in the panel's order - each column
-// its rays' knots merged in fast memory and its equation evaluated from the
-// top of the screen to the bottom in one go, written along a panel row.
-// Both cores take the next band from a shared counter: compose the columns,
-// add the stars, replay the recorded picture (turned to the panel's axes),
-// and swap the bytes for the bus. This core also sends finished bands in
-// order between its own, each in one transfer left going while it works.
-// A band waits for its slot until the band SLOTS before it is out.
-
-static const int BW = 24, BANDS = SW / BW, SLOTS = 5;
-static uint16_t *s_port[SLOTS] = {}; // bands in the panel's order: BW rows of SH pixels
-static int s_nextBand = 0;
-static volatile int s_sentBands = 0; // bands wholly out (the last one sent may still be going)
-static volatile uint8_t s_ready[BANDS];
-static Knot s_cbuf[2][MAXK];        // a column being made, per core
-static RKnot s_ctmp[2][MAXK * 2];   // and the merge's scratch
-static int s_sendNext = 0;                        // the next band to send
-static int s_pumpCore = -1;                       // the core that sends (it checks between columns)
-static bool trySend();
-static int16_t s_colTop[SW];                      // each column's farthest knot (stars show above it)
-
-#ifndef PC_SIM
-static Arduino_ESP32QSPI *s_bus = nullptr; // the DMA path, when the send buffers are DMA-capable
-static bool s_sendOpen = false;            // a band still going out
-#endif
-
-// Where the band time goes, per core: compose, replay, swap, send, wait.
-static volatile uint32_t s_prof[2][5];
-static inline int coreNo() {
-#ifndef PC_SIM
-  return xPortGetCoreID() & 1;
-#else
-  return 0;
-#endif
-}
-// The loops below are each their own small function (see NOINL).
-
-// Sky rows [r, rEnd) of column X, one value for each pair of rows.
-IRAM_ATTR static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
-  const int dx = X - s_sunXi;
-  if (dx > -89 && dx < 89) { // the sun's (or moon's) columns: the full sum
-    for (; r < rEnd; r += 2) {
-      uint16_t c = skyAt(X, r);
-      *p++ = c;
-      if (r + 1 < rEnd) *p++ = c;
-    }
-    return;
-  }
-  const int hz = s_skyCol[X].hz, glow = s_skyCol[X].glow;
-  const uint8_t *cl = s_clouds + s_skyCol[X].cx;
-  const uint16_t *tab = s_skyTab;
-  for (; r < rEnd; r += 2) {
-    int up = hz - r, i = SKYOFF - up;
-    uint16_t c = tab[i < 0 ? 0 : i >= SKYN ? SKYN - 1 : i];
-    if (up > 4 && up < 140) { // the cloud band, lit on top, shaded beneath
-      int cy = (up * 9) >> 5;
-      if (cy < CH) {
-        int a = cl[cy * CW];
-        if (a >= 8) {
-          int a2 = cy + 2 < CH ? cl[(cy + 2) * CW] : 0;
-          int k = 158 + (((a - a2) * 117) >> 6);
-          k = k < 38 ? 38 : k > 255 ? 255 : k;
-          c = mix565(c, s_cloudTab[k >> 3], (a * 243) >> 8);
-        }
-      }
-    }
-    if (glow && up >= 0 && up < 120) { int w = 120 - up; c = mix565(c, s_glowC, (glow * w * w) >> 14); }
-    *p++ = c;
-    if (r + 1 < rEnd) *p++ = c;
-  }
-}
-
-// n rows of land between two knots: the colour fades from ca to cb (spread
-// form) as t (16.16) climbs by dt a row; near ground gets the relief, read
-// at the world place uv - u and v (1/16 units, 8.8 fixed, only their low
-// bits matter) packed in one word, stepping by uvS.
-IRAM_ATTR static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t ca, uint32_t cb, uint32_t uv, uint32_t uvS, int amp) {
-  if (!amp) {
-    for (; n > 0; n--, t += dt) {
-      uint32_t w = (uint32_t)t >> 11;
-      *p++ = unspread(((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F);
-    }
-    return;
-  }
-  const int8_t *rel = s_mem->rel;
-  for (; n > 0; n--, t += dt, uv += uvS) {
-    uint32_t w = (uint32_t)t >> 11;
-    uint32_t c = ((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F;
-    uint32_t ui = uv >> 24, vi = (uv >> 8) & 255;
-    int d = rel[((vi >> 2) << 6) | (ui >> 2)] + (rel[((vi & 63) << 6) | (ui & 63)] >> 1);
-    int kk = 256 + ((d * amp) >> 8);
-    int R = ((int)((c >> 11) & 31) * kk) >> 8, G = ((int)((c >> 21) & 63) * kk) >> 8, B = ((int)(c & 31) * kk) >> 8;
-    *p++ = (uint16_t)(((R > 31 ? 31 : R) << 11) | ((G > 63 ? 63 : G) << 5) | (B > 31 ? 31 : B));
-  }
-}
-
-// Water rows [r, rEnd) in knot k's span: its own colour, with the column
-// above it mirrored (see mirrorAt).
-IRAM_ATTR static NOINL void waterRun(const Knot &a, const Knot &b, int X, int r, int rEnd, uint16_t *p, const uint16_t *col, int t, int dt) {
-  // All in the spread form: the water's colour fades from a to b; the
-  // mirrored pixel is darkened to 7/8 and laid over it by the row's strength.
-  const uint32_t M = 0x07E0F81F, ca = spread(a.c), cb = spread(b.c);
-  const int m0 = 2 * a.wt - 8;
-  if (r == 0 && r < rEnd) { // nothing above yet: the sky's own sum
-    *p++ = mix565(a.c, mirrorAt(col, X, a.wt, 0), s_rowA[0]);
-    r++;
-    t += dt;
-  }
-  // No calls in here (each call costs the loop most of its registers): a
-  // mirror row above the screen reads the top row, sky as well.
-  for (; r < rEnd; r++, p++, t += dt) {
-    const uint32_t w = (uint32_t)(t < 0 ? 0 : t > 65535 ? 65535 : t) >> 11;
-    const uint32_t c = ((ca * (32 - w) + cb * w) >> 5) & M;
-    int mr = (m0 - r * 16 + s_wob[r] * 4) >> 4;
-    mr = mr >= r ? r - 1 : mr < 0 ? 0 : mr;
-    const uint32_t sc = spread(col[mr]);
-    const uint32_t d = ((sc * 7) >> 3) & M;
-    const uint32_t ra = ((uint32_t)s_rowA[r] + 4) >> 3;
-    *p = unspread(((c * (32 - ra) + d * ra) >> 5) & M);
-  }
-}
-
-// Rows [r, rEnd) of a column inside knot k's span, along p: one division
-// for the span, then everything steps down the rows by additions alone.
-static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, const uint16_t *col) {
-  const Knot &a = C[k];
-  const Knot &b = k + 1 < n ? C[k + 1] : a;
-  int span = b.y - a.y;
-  int d0 = r * 16 + 8 - a.y;
-  int dt = 0, t = 0; // 16.16: where row r's centre is in the span, and a row's step
-  if (span > 0) {
-    int inv = (1 << 26) / span; // 2^26 / span: one division for the span
-    dt = inv >> 6;
-    t = (int)(((int64_t)d0 * inv) >> 10);
-  }
-  if (a.fl & KF_WATER) { waterRun(a, b, X, r, rEnd, p, col, t, dt); return; }
-  // Rows here lie inside the span, so t stays in [0, 1); clamped anyway.
-  t = t < 0 ? 0 : t > 65535 ? 65535 : t;
-  if (t + (int64_t)dt * (rEnd - r - 1) > 65535) dt = rEnd - r > 1 ? (65535 - t) / (rEnd - r - 1) : 0;
-  int zt = (a.z + b.z) >> 1;
-  int amp = zt < DETZ ? ((DETZ - zt) << 8) / DETZ : 0; // relief strength for the span, /256
-  uint32_t uv = 0, uvS = 0;
-  if (amp) {
-    int du = (int8_t)(b.u - a.u), dv = (int8_t)(b.v - a.v);
-    uint32_t U = (uint32_t)(a.u * 256 + du * (t >> 8)), V = (uint32_t)(a.v * 256 + dv * (t >> 8));
-    uint32_t uS = (uint32_t)(((int64_t)du * dt) >> 8), vS = (uint32_t)(((int64_t)dv * dt) >> 8);
-    uv = (U << 16) + (V & 0xFFFF);
-    uvS = (uS << 16) + (vS & 0xFFFF);
-  }
-  landRun(p, rEnd - r, t, dt, spread(a.c), spread(b.c), uv, uvS, amp);
-}
-
-// A whole screen column, top to bottom, along p.
-IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
-  uint16_t *const col = p;
-  int k = -1, r = 0;
-  while (r < SH) {
-    int edge = k + 1 < n ? C[k + 1].y : 32767; // where the next knot's span begins
-    int rEnd = edge >> 4;                       // rows wholly above it
-    if (rEnd > SH) rEnd = SH;
-    if (rEnd > r) {
-      if (k < 0) skyRun(p, X, r, rEnd);
-      else if (rEnd - r <= 2) { // dense ground: a row or two between knots, evaluated directly
-        for (int rr = r; rr < rEnd; rr++) p[rr - r] = landAt(C, k, n, rr * 16 + 8, X, rr, col);
-      }
-      else fillSpan(C, k, n, X, r, rEnd, p, col);
-      p += rEnd - r;
-      r = rEnd;
-    }
-    if (r >= SH) break;
-    // Row r holds the edge: past every knot that starts inside it, and the
-    // pixel blends the two sides by how much of the row each covers.
-    int k2 = k + 1;
-    while (k2 + 1 < n && C[k2 + 1].y < (r + 1) * 16) k2++;
-    int cover = (r + 1) * 16 - edge; // 1/16 rows below the edge
-    // Above the edge: the pixel just made above it (it differs from the
-    // colour inside this row by a row's change at most). Below: the knot
-    // that starts here, as its own row would show it.
-    uint16_t up = r > 0 ? p[-1] : k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r, col);
-    const Knot &e = C[k2];
-    uint16_t dn = (e.fl & KF_WATER) ? mix565(e.c, mirrorAt(col, X, e.wt, r), s_rowA[r]) : relief(e.c, e.u, e.v, e.z);
-    *p++ = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
-    r++;
-    k = k2;
-  }
-}
-
-// The screen column shown on panel row pr, and where band k's columns are.
-static inline int colOfRow(int pr, bool fl) { return fl ? pr : SW - 1 - pr; }
-static inline void bandCols(int k, bool fl, int &x0, int &x1) {
-  x0 = fl ? k * BW : SW - (k + 1) * BW;
-  x1 = x0 + BW;
-}
-// Screen pixel (X, y) of band k in its buffer.
-static inline uint16_t *bandPx(uint16_t *buf, int k, bool fl, int X, int y) {
-  int j = (fl ? X : SW - 1 - X) - k * BW;
-  return buf + j * SH + (fl ? SH - 1 - y : y);
-}
-
-IRAM_ATTR static NOINL void composeBand(uint16_t *buf, int k, bool fl) {
-  if (s_loadingBg) {
-    uint16_t g[SH];
-    for (int r = 0; r < SH; r++) { float y = r * 0.5f; g[r] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f); }
-    for (int j = 0; j < BW; j++)
-      for (int r = 0; r < SH; r++) buf[j * SH + (fl ? SH - 1 - r : r)] = g[r];
-    return;
-  }
-  const int cn = coreNo();
-  Knot *C = s_cbuf[cn];
-  for (int j = 0; j < BW; j++) {
-    int X = colOfRow(k * BW + j, fl);
-    int n = makeCol(X, C, s_ctmp[cn]);
-    s_colTop[X] = n ? C[0].y : 32767;
-    composeCol(C, n, X, buf + j * SH);
-    if (cn == s_pumpCore) trySend(); // keep the panel's bus busy
-  }
-  // Stars, where the sky shows.
-  int x0, x1;
-  bandCols(k, fl, x0, x1);
-  for (int s2 = 0; s2 < s_nStar; s2++) {
-    const Star &sr = s_star[s2];
-    if (sr.x < x0 || sr.x >= x1 || sr.y < 0 || sr.y >= SH) continue;
-    if (s_colTop[sr.x] <= sr.y * 16 + 8) continue;
-    uint16_t *q = buf + ((fl ? sr.x : SW - 1 - sr.x) - k * BW) * SH + sr.y;
-    *q = mix565(*q, 0xffff, sr.a);
-  }
-  // The columns were made top first; turned over, the panel wants them the other way.
-  if (fl)
-    for (int j = 0; j < BW; j++) {
-      uint16_t *a = buf + j * SH, *b = a + SH - 1;
-      while (a < b) { uint16_t t = *a; *a++ = *b; *b-- = t; }
-    }
-}
-
-// The recorded picture is in the game's half-resolution landscape
-// coordinates; the band is in the panel's (portrait) pixels. Raster draws
-// into the band with its rows the panel's rows: (x, y) -> (y, FW - x), or
-// (FH - y, x) when the screen is turned over - a quarter turn either way,
-// so ellipses swap their radii and turned ones their angle.
-static inline void toPanel(bool fl, float x, float y, float &ox, float &oy) {
-  if (fl) { ox = FH - y; oy = x; }
-  else { ox = y; oy = FW - x; }
-}
-
-// Fills screen pixels [X0, X1) x [Y0, Y1) of band k.
-IRAM_ATTR static void fillScreenRect(uint16_t *buf, int k, bool fl, int X0, int Y0, int X1, int Y1, uint16_t col) {
-  int bx0, bx1;
-  bandCols(k, fl, bx0, bx1);
-  if (X0 < bx0) X0 = bx0;
-  if (X1 > bx1) X1 = bx1;
-  if (Y0 < 0) Y0 = 0;
-  if (Y1 > SH) Y1 = SH;
-  if (X0 >= X1 || Y0 >= Y1) return;
-  for (int X = X0; X < X1; X++) {
-    uint16_t *p = bandPx(buf, k, fl, X, fl ? Y1 - 1 : Y0);
-    for (int y = Y0; y < Y1; y++) *p++ = col;
-  }
-}
-
-// One glyph at full resolution: each font pixel a px square.
-IRAM_ATTR static void glyphBand(uint16_t *buf, int k, bool fl, int lx, int ly, unsigned char ch, int px, uint16_t col) {
-  for (int cx = 0; cx < 5; cx++) {
-    uint8_t bits = font[ch * 5 + cx];
-    for (int cy = 0; cy < 8; cy++, bits >>= 1)
-      if (bits & 1) fillScreenRect(buf, k, fl, lx + cx * px, ly + cy * px, lx + cx * px + px, ly + cy * px + px, col);
-  }
-}
-
-// The shapes that make up most of the picture - lines (the rings are 64
-// each), ellipses and polygons - filled here rather than through Raster:
-// the same pixel-centre rules and blend, without a division per edge per
-// row or the layers of calls. Coordinates are the band's full-resolution
-// panel pixels; B.top is the band's first panel row.
-struct PBand { uint16_t *buf; int top; };
-
-static inline int roundAway(float x) { return x >= 0 ? (int)(x + 0.5f) : -(int)(-x + 0.5f); }
-// Pixel range covered by [a, b) sampling at pixel centres, never less than a
-// pixel for anything at least ~1/3 px wide (as Raster's cover()).
-static inline void coverPx(float a, float b, int &i0, int &i1) {
-  i0 = roundAway(a);
-  i1 = roundAway(b);
-  if (i1 <= i0 && b - a > 0.35f) i1 = i0 + 1;
-}
-static inline void pSpan(const PBand &B, int y, int x0, int x1, uint16_t c, uint8_t a) {
-  if (x0 < 0) x0 = 0;
-  if (x1 > SH) x1 = SH;
-  if (x1 <= x0) return;
-  uint16_t *p = B.buf + (y - B.top) * SH + x0, *e = p + (x1 - x0);
-  const uint32_t a6 = ((uint32_t)a + 2) >> 2; // the blend in 1/64 steps: red and blue in one multiply, green in another
-  if (a6 >= 64) { while (p < e) *p++ = c; return; }
-  if (!a6) return;
-  const uint32_t ia = 64 - a6, crb = (c & 0xF81Fu) * a6, cg = (c & 0x07E0u) * a6;
-  for (; p < e; p++) {
-    const uint32_t d = *p;
-    *p = (uint16_t)(((((d & 0xF81Fu) * ia + crb) >> 6) & 0xF81Fu) | ((((d & 0x07E0u) * ia + cg) >> 6) & 0x07E0u));
-  }
-}
-// A convex polygon, hard-edged, up to 16 points.
-IRAM_ATTR static NOINL void pPoly(const PBand &B, const float *xy, int n, uint16_t c, uint8_t a) {
-  float ymin = xy[1], ymax = xy[1];
-  for (int i = 1; i < n; i++) {
-    float y = xy[i * 2 + 1];
-    ymin = y < ymin ? y : ymin;
-    ymax = y > ymax ? y : ymax;
-  }
-  int r0 = (int)ceilf(ymin - 0.5f), r1 = (int)floorf(ymax - 0.5f);
-  if (r0 < B.top) r0 = B.top;
-  if (r1 > B.top + BW - 1) r1 = B.top + BW - 1;
-  if (r0 > r1) return;
-  // Each edge once: its rows, a point and its slope.
-  float ex[16], ey[16], em[16], elo[16], ehi[16];
-  int ne = 0;
-  for (int i = 0; i < n; i++) {
-    int j = i + 1 < n ? i + 1 : 0;
-    float x0 = xy[i * 2], y0 = xy[i * 2 + 1], x1 = xy[j * 2], y1 = xy[j * 2 + 1];
-    if (y0 == y1) continue;
-    float lo = y0 < y1 ? y0 : y1, hi = y0 < y1 ? y1 : y0;
-    if (hi <= r0 + 0.5f || lo > r1 + 0.5f) continue;
-    ex[ne] = x0; ey[ne] = y0; em[ne] = (x1 - x0) / (y1 - y0); elo[ne] = lo; ehi[ne] = hi;
-    ne++;
-  }
-  for (int yi = r0; yi <= r1; yi++) {
-    float yc = yi + 0.5f, xl = 1e9f, xr = -1e9f;
-    for (int e = 0; e < ne; e++) {
-      if (elo[e] <= yc && yc < ehi[e]) {
-        float x = ex[e] + (yc - ey[e]) * em[e];
-        xl = x < xl ? x : xl;
-        xr = x > xr ? x : xr;
-      }
-    }
-    if (xr < xl || xl > 30000 || xr < -30000) continue;
-    if (xl < -1) xl = -1;
-    if (xr > 30000) xr = 30000;
-    int i0, i1;
-    coverPx(xl, xr, i0, i1);
-    pSpan(B, yi, i0, i1, c, a);
-  }
-}
-// A line w wide (half-resolution units, as recorded) between two panel
-// points in half-resolution units: a quad, as Raster::line.
-static void pLine(const PBand &B, float x0, float y0, float x1, float y1, float w, uint16_t c, uint8_t a) {
-  float lo = (y0 < y1 ? y0 : y1) - w, hi = (y0 < y1 ? y1 : y0) + w;
-  if (hi * 2 < B.top || lo * 2 >= B.top + BW) return;
-  float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
-  if (len < 0.01f) return;
-  if (w < 1) w = 1;
-  float k = w / len; // twice the half width over the length, at full resolution
-  float nx = -dy * k, ny = dx * k;
-  x0 *= 2; y0 *= 2; x1 *= 2; y1 *= 2;
-  float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
-  pPoly(B, q, 4, c, a);
-}
-// A rectangle, corner and size in half-resolution panel units (as Raster::rect).
-static void pRect(const PBand &B, float x, float y, float w, float h, uint16_t c, uint8_t a) {
-  x *= 2; y *= 2; w *= 2; h *= 2;
-  if (w <= 0 || h <= 0) return;
-  float xr = x + w;
-  if (x > 30000 || xr < -30000) return;
-  if (x < -1) x = -1;
-  if (xr > 30000) xr = 30000;
-  int x0, x1, y0, y1;
-  coverPx(x, xr, x0, x1);
-  coverPx(y, y + h, y0, y1);
-  if (y0 < B.top) y0 = B.top;
-  if (y1 > B.top + BW) y1 = B.top + BW;
-  for (int yy = y0; yy < y1; yy++) pSpan(B, yy, x0, x1, c, a);
-}
-// An axis-aligned ellipse, centre and radii in half-resolution panel units.
-IRAM_ATTR static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float ry, uint16_t c, uint8_t a) {
-  cx *= 2; cy *= 2; rx *= 2; ry *= 2;
-  if (cy + ry < B.top || cy - ry >= B.top + BW) return;
-  if (rx < 0.3f || ry < 0.3f) {
-    int y = (int)floorf(cy);
-    if (rx >= 0.15f && ry >= 0.15f && y >= B.top && y < B.top + BW) pSpan(B, y, (int)floorf(cx), (int)floorf(cx) + 1, c, a);
-    return;
-  }
-  int r0 = (int)ceilf(cy - ry - 0.5f), r1 = (int)floorf(cy + ry - 0.5f);
-  if (r0 < B.top) r0 = B.top;
-  if (r1 > B.top + BW - 1) r1 = B.top + BW - 1;
-  const float iry = 1 / ry;
-  for (int yi = r0; yi <= r1; yi++) {
-    float dy = (yi + 0.5f - cy) * iry, q = 1 - dy * dy;
-    if (q <= 0) continue;
-    float hw = rx * sqrtf(q);
-    int i0, i1;
-    coverPx(cx - hw, cx + hw, i0, i1);
-    pSpan(B, yi, i0, i1, c, a);
-  }
-}
-
-// The recorded picture, at full resolution with hard edges (at full
-// resolution they are already fine, and smoothing every shape in every
-// band cost about a fifth of the frame).
-IRAM_ATTR static NOINL void replayBand(uint16_t *buf, int k, bool fl) {
-  Raster::target(buf, SH, BW, k * BW);
-  Raster::setScale(2);
-  Raster::smooth(false);
-  int x0, x1;
-  bandCols(k, fl, x0, x1);
-  const float turn = fl ? PI_F / 2 : -PI_F / 2;
-  const PBand B = {buf, k * BW};
-  for (int i = 0; i < s_nOps; i++) {
-    const Op &o = s_ops[i];
-    if (o.x1 < x0 || o.x0 >= x1) continue;
-    const float *f = s_fpool + o.at;
-    float ax, ay, bx, by;
-    switch (o.kind) {
-      case OP_POLY: {
-        float q[32];
-        for (int v = 0; v < o.n; v++) { toPanel(fl, f[v * 2], f[v * 2 + 1], q[v * 2], q[v * 2 + 1]); q[v * 2] *= 2; q[v * 2 + 1] *= 2; }
-        pPoly(B, q, o.n, o.c, o.a);
-        break;
-      }
-      case OP_LINE:
-        toPanel(fl, f[0], f[1], ax, ay);
-        toPanel(fl, f[2], f[3], bx, by);
-        pLine(B, ax, ay, bx, by, f[4], o.c, o.a);
-        break;
-      case OP_ELLIPSE: toPanel(fl, f[0], f[1], ax, ay); pEllipse(B, ax, ay, f[3], f[2], o.c, o.a); break;
-      case OP_ELLROT: toPanel(fl, f[0], f[1], ax, ay); Raster::ellipseRot(ax, ay, f[2], f[3], f[4] + turn, o.c, o.a); break;
-      case OP_RECT:
-      case OP_RRECT:
-        // The corner that becomes the top left: (x, y + h) turned over, (x + w, y) not.
-        if (fl) toPanel(fl, f[0], f[1] + f[3], ax, ay);
-        else toPanel(fl, f[0] + f[2], f[1], ax, ay);
-        if (o.kind == OP_RECT) pRect(B, ax, ay, f[3], f[2], o.c, o.a);
-        else Raster::roundRect(ax, ay, f[3], f[2], f[4], o.c, o.a);
-        break;
-      case OP_TEXT: {
-        const char *s = s_cpool + o.str;
-        int x = (int)f[0] * 2, y = (int)f[1] * 2, px = o.size * 2;
-        for (int c = 0; s[c]; c++) {
-          const int gx = x + c * 6 * px;
-          if (gx + 5 * px + 2 <= x0 || gx >= x1) continue; // not in this band's columns
-          if (o.n) glyphBand(buf, k, fl, gx + 2, y + 2, (unsigned char)s[c], px, 0);
-          glyphBand(buf, k, fl, gx, y, (unsigned char)s[c], px, o.c);
-        }
-        break;
-      }
-    }
-  }
-}
-
-// A band is made in two stages: its land, then the recorded picture over
-// it (and its bytes swapped for the bus).
-static void composeStage(int k) {
-  const int cn = coreNo();
-  uint32_t q0 = micros();
-  composeBand(s_port[k % SLOTS], k, s_gfx->flipped());
-  s_prof[cn][0] += micros() - q0;
-}
-IRAM_ATTR static void finishStage(int k) {
-  const int cn = coreNo();
-  uint16_t *buf = s_port[k % SLOTS];
-  uint32_t q1 = micros();
-  replayBand(buf, k, s_gfx->flipped());
-  uint32_t q2 = micros();
-  s_prof[cn][1] += q2 - q1;
-#ifndef PC_SIM
-  if (s_bus) {
-    // The panel takes its pixels high byte first.
-    uint32_t *w = (uint32_t *)buf;
-    for (int i = 0; i < BW * SH / 2; i++) { uint32_t v = w[i]; w[i] = ((v >> 8) & 0x00FF00FF) | ((v << 8) & 0xFF00FF00); }
-  }
-#endif
-  s_prof[cn][2] += micros() - q2;
-  __atomic_store_n(&s_ready[k], 1, __ATOMIC_RELEASE);
-}
-
-static void sendBand(int k) {
-#ifndef PC_SIM
-  if (s_bus) {
-    // The last band must be out before the window changes; this one is
-    // left going out (one transfer: the bus takes up to 32 KB at once)
-    // while the next is made.
-    if (s_sendOpen) { s_bus->pixelsEnd(); s_sendOpen = false; }
-    Arduino_TFT *tft = static_cast<Arduino_TFT *>(s_panel);
-    tft->writeAddrWindow(0, k * BW, SH, BW);
-    s_bus->pixelsBegin();
-    s_bus->pixelsQueue(s_port[k % SLOTS], SH * BW);
-    s_sendOpen = true;
-    return;
-  }
-#endif
-  s_panel->draw16bitRGBBitmap(0, k * BW, s_port[k % SLOTS], SH, BW);
-}
-
-static inline int takeBand() { return __atomic_fetch_add(&s_nextBand, 1, __ATOMIC_ACQ_REL); }
-static inline bool bandReady(int k) { return __atomic_load_n(&s_ready[k], __ATOMIC_ACQUIRE); }
-
-static void drawTaken(int k) {
-  composeStage(k);
-  finishStage(k);
-}
-
-// On the second core: take bands until none are left.
-static bool s_listDone = true;   // the picture over the land is recorded
-static bool s_bandsEarly = false; // the second core started on this frame's bands already
-static inline bool listDone() { return __atomic_load_n(&s_listDone, __ATOMIC_ACQUIRE); }
-
-// While the picture over the land is still being recorded (the start of a
-// frame), the second core makes the land of the bands it takes and
-// finishes them once the list is done.
-static void bandJob(int, int) {
-  int pend[SLOTS], np = 0, ip = 0;
-  for (;;) {
-    if (ip < np && listDone()) { finishStage(pend[ip++]); continue; }
-    int k = takeBand();
-    if (k >= BANDS) break;
-    uint32_t w0 = micros();
-    while (k - SLOTS >= s_sentBands) // its slot is still waiting to go out
-      if (ip < np && listDone()) finishStage(pend[ip++]); // (which may be one of these)
-    s_prof[0][4] += micros() - w0;
-    if (ip == np && listDone()) { drawTaken(k); continue; }
-    composeStage(k);
-    pend[np++] = k;
-  }
-  if (ip < np) {
-    uint32_t w0 = micros();
-    while (!listDone()) { for (volatile int d = 0; d < 50; d++) {} }
-    s_prof[0][4] += micros() - w0;
-    while (ip < np) finishStage(pend[ip++]);
-  }
-}
-
-// Sends the next band if it is made and the bus is free (never waits).
-static bool trySend() {
-  if (s_sendNext >= BANDS || !bandReady(s_sendNext)) return false;
-#ifndef PC_SIM
-  if (s_bus && s_sendOpen && GPSPI2.cmd.usr) return false; // the panel's bus (SPI2) still busy
-#endif
-  uint32_t w1 = micros();
-  sendBand(s_sendNext);
-  s_prof[1][3] += micros() - w1;
-  s_sentBands = s_sendNext; // sending it finished the one before
-  s_sendNext++;
-  return true;
-}
-// Sends the next band, waiting for it to be made and for the bus.
-static void sendWait() {
-  uint32_t w0 = micros();
-  while (!bandReady(s_sendNext)) {} // the other core is finishing it
-  uint32_t w1 = micros();
-  s_prof[1][4] += w1 - w0;
-  sendBand(s_sendNext);
-  s_prof[1][3] += micros() - w1;
-  s_sentBands = s_sendNext;
-  s_sendNext++;
-}
-
-static void resetBands() {
-  memset((void *)s_ready, 0, sizeof(s_ready));
-  s_sentBands = 0;
-  s_sendNext = 0;
-  s_pumpCore = coreNo();
-  __atomic_store_n(&s_nextBand, 0, __ATOMIC_RELEASE);
-}
-
-// Right after the march: the second core starts on the bands' land while
-// this one records the things in the air and the text. Nothing may use the
-// second core until renderBands.
-static void startBandsEarly() {
-#ifndef PC_SIM
-  if (!s_worker) return;
-  resetBands();
-  __atomic_store_n(&s_listDone, false, __ATOMIC_RELEASE);
-  s_bandsEarly = true;
-  runAsync(bandJob);
-#endif
-}
-
-static void renderBands(bool both) {
-#ifdef PC_SIM
-  both = false;
-#endif
-  if (s_bandsEarly) {
-    s_bandsEarly = false;
-    s_pumpCore = coreNo();
-    __atomic_store_n(&s_listDone, true, __ATOMIC_RELEASE);
-  } else {
-    resetBands();
-    if (both) runAsync(bandJob);
-  }
-  while (s_sendNext < BANDS) {
-    if (trySend()) continue;
-    int k = __atomic_load_n(&s_nextBand, __ATOMIC_ACQUIRE) < BANDS ? takeBand() : BANDS;
-    if (k >= BANDS) { sendWait(); continue; }
-    while (k - SLOTS >= s_sentBands) sendWait(); // free its slot first
-    drawTaken(k);
-  }
-  s_pumpCore = -1;
-  waitAsync();
-#ifndef PC_SIM
-  if (s_sendOpen) { s_bus->pixelsEnd(); s_sendOpen = false; }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2092,20 +1175,10 @@ static bool project(float wx, float wy, float wz, float &sx, float &sy, float &z
 }
 
 static inline uint8_t depthByte(float z) { return (uint8_t)clampf(z / ZFAR * 250, 0, 252); }
-// Whether a point at half-resolution (sx, sy), distance zc, shows in front
-// of the land: the ray's nearest knot whose top is at or above that row is
-// the ground there (none: the sky). Knots run nearest first, tops rising.
 static inline bool visibleAt(float sx, float sy, float zc) {
   int ix = (int)sx, iy = (int)sy;
   if (ix < 0 || iy < 0 || ix >= FW || iy >= FH) return true;
-  const RKnot *R = s_ray + ix * MAXK;
-  int lo = 0, hi = s_rayN[ix], lim = (iy + 1) * 32;
-  while (lo < hi) {
-    int m = (lo + hi) >> 1;
-    if (R[m].y < lim) hi = m; else lo = m + 1;
-  }
-  if (lo >= s_rayN[ix]) return true;
-  return depthByte(zc) < (((R[lo].z & 0xFE) * 250 / 255) & 0xFE);
+  return depthByte(zc) < s_depth[iy * FW + ix];
 }
 static float hazeOf(float zc) { return 1 - expf(-W->fogDensity * zc / ZFAR); }
 
@@ -2495,9 +1568,22 @@ static void drawStreaks(float strength, float dt) {
 }
 
 // A lens flare when the sun shines straight in.
+// The sun's glow: wide soft rings of its light over everything near it,
+// stronger the lower it stands (dawn, dusk).
+static void drawSunGlow() {
+  if (s_tod == T_NIGHT || s_sunX < -60 || s_sunX >= FW + 60 || s_sunY < -60 || s_sunY >= FH + 60) return;
+  int ix = (int)clampf(s_sunX, 0, FW - 1), iy = (int)clampf(s_sunY, 0, FH - 1);
+  if (s_sunX >= 0 && s_sunX < FW && s_sunY >= 0 && s_sunY < FH && s_depth[iy * FW + ix] < 254) return; // behind the land
+  float k = s_tod == T_DAY ? 0.6f : 1.0f;
+  uint16_t c = rgb(mixHex(W->sun, 0xffffff, 0.35f));
+  circle(s_sunX, s_sunY, 64, c, (uint8_t)(12 * k));
+  circle(s_sunX, s_sunY, 36, c, (uint8_t)(18 * k));
+  circle(s_sunX, s_sunY, 18, c, (uint8_t)(26 * k));
+}
+
 static void drawFlare() {
   if (s_tod == T_NIGHT || s_sunX < 0 || s_sunX >= FW || s_sunY < 0 || s_sunY >= FH) return;
-  if (!visibleAt(s_sunX, s_sunY, ZFAR)) return; // behind the land
+  if (s_depth[(int)s_sunY * FW + (int)s_sunX] < 254) return; // behind the land
   float dx = FW / 2 - s_sunX, dy = FH / 2 - s_sunY;
   float near = 1 - clampf(sqrtf(dx * dx + dy * dy) / 160, 0, 1);
   if (near <= 0) return;
@@ -2508,113 +1594,286 @@ static void drawFlare() {
 
 // --- the heron -------------------------------------------------------------------------
 
-// The white heron, in its own frame (x forward, y right, z up), after
-// photographs of herons in flight: broad wings in three parts (shoulder,
-// elbow, wrist) with pale coverts, grey secondaries, a white wrist patch
-// and five dark primaries fanned like fingers; a short body with a white
-// belly; the neck folded back in an S, a black crown stripe and an orange
-// bill; the legs trailing behind. Slow, deep wingbeats bend each wing at
-// the elbow and the wrist and fold it a little on the upstroke.
-static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float pitch, float flap) {
+// The heron, in its own frame (x forward, y right, z up), drawn after
+// photographs of a grey heron in flight over a river: long broad wings
+// bowed down at the tips, pale ash-grey coverts with a whitish leading edge,
+// slate secondaries behind with a ragged trailing edge, black primaries
+// spread like fingers; a white head and neck folded back into the
+// shoulders, a black stripe over the eye running back into a plume, a long
+// yellow bill, and the legs trailing well past the tail. Seen from below,
+// the wing is paler. Drawn twice: hard-edged, then with smooth edges, so
+// the triangles never show seams and the outline is clean.
+//
+// The pose:  flap  wingbeat phase        glide  0 beating .. 1 held out, bowed
+//            fold  1 = wings folded      legs   0 trailing .. 1 hanging (landing)
+//            neck  0 tucked .. 1 stretched up (standing)
+struct HeronPose { float flap = 0, glide = 0, fold = 0, legs = 0, neck = 0; };
+
+static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float pitch, const HeronPose &P,
+                      bool mirror = false, uint8_t alpha = 255) {
   const float S = 1.12f;
-  float b = sinf(flap);
-  float wa = b * 0.9f, wb = b * 1.9f, wc = b * 2.8f;       // elbow, wrist, tip lift
-  float fold = b > 0 ? 1 - 0.12f * b : 1;                   // a little in on the upstroke
-  float(&V)[64][3] = s_mem->heronV;
+  float b = sinf(P.flap) * (1 - P.glide);           // > 0: wings up
+  float bow = P.glide * 0.9f + (b < 0 ? -b * 0.35f : 0); // tips bowed down: a glide, a downstroke
+  float fw = b > 0 ? 1 - 0.12f * b : 1;              // a little in on the upstroke
+  float(&V)[160][3] = s_mem->heronV;
   int nv = 0;
   auto add = [&](float x, float y, float z) { V[nv][0] = x; V[nv][1] = y; V[nv][2] = z; return nv++; };
-  // Body and head.
-  int C = add(1.5f, 0, 0.25f), Tp = add(-0.2f, 0, 0.9f), Rp = add(-2.3f, 0, 0.35f), Bl = add(-0.3f, 0, -0.5f);
-  int SL = add(-0.2f, -0.8f, 0.2f), SR = add(-0.2f, 0.8f, 0.2f);
-  int N1 = add(1.9f, 0, -0.35f), N2 = add(2.6f, 0, 0.3f), NL = add(2.2f, -0.32f, 0.25f), NR = add(2.2f, 0.32f, 0.25f);
-  int Hd = add(2.95f, 0, 0.62f), HT = add(2.8f, 0, 1.02f), HL = add(2.95f, -0.24f, 0.78f), HR = add(2.95f, 0.24f, 0.78f);
-  int BT = add(5.0f, 0, 0.5f), BU = add(3.2f, 0, 0.5f);
-  int TL = add(-3.3f, -0.65f, 0.42f), TR = add(-3.3f, 0.65f, 0.42f), TC = add(-3.5f, 0, 0.5f);
-  int HipL = add(-1.9f, -0.15f, 0.2f), HipR = add(-1.9f, 0.15f, 0.2f), FtL = add(-5.0f, -0.12f, 0.45f), FtR = add(-5.0f, 0.12f, 0.45f);
+  auto mixP = [&](int a, int c, float t) {
+    return add(lerpf(V[a][0], V[c][0], t), lerpf(V[a][1], V[c][1], t), lerpf(V[a][2], V[c][2], t));
+  };
+  // Body.
+  int C = add(1.4f, 0, 0.2f), Tp = add(-0.3f, 0, 0.78f), Rp = add(-2.2f, 0, 0.3f), Bl = add(-0.4f, 0, -0.55f);
+  int SL = add(-0.3f, -0.75f, 0.15f), SR = add(-0.3f, 0.75f, 0.15f);
+  // Neck and head: tucked into the shoulders in flight (the neck a pouch
+  // below the breast), stretched up when she stands.
+  float nk = P.neck;
+  int N1 = add(lerpf(1.7f, 1.45f, nk), 0, lerpf(-0.3f, 0.6f, nk));
+  int N2 = add(lerpf(2.35f, 1.85f, nk), 0, lerpf(0.25f, 2.3f, nk));
+  float hx = lerpf(2.75f, 2.2f, nk), hz = lerpf(0.62f, 3.5f, nk);
+  int NL = add(V[N2][0] - 0.1f, -0.3f, V[N2][2]), NR = add(V[N2][0] - 0.1f, 0.3f, V[N2][2]);
+  int Hd = add(hx, 0, hz), HT = add(hx - 0.15f, 0, hz + 0.36f);
+  int HL = add(hx + 0.05f, -0.22f, hz + 0.15f), HR = add(hx + 0.05f, 0.22f, hz + 0.15f);
+  int BT = add(hx + 2.0f, 0, hz - 0.12f - 0.4f * nk), BU = add(hx + 0.3f, 0, hz + 0.12f);
+  int PL = add(hx - 1.5f, 0, hz + 0.05f); // the plume's end
+  // Tail.
+  int TL = add(-3.2f, -0.6f, 0.38f), TR = add(-3.2f, 0.6f, 0.38f), TC = add(-3.45f, 0, 0.42f);
+  // Legs: trailing past the tail, or hanging down and forward to land.
+  float lg = P.legs;
+  int HipL = add(-1.8f, -0.15f, 0.1f), HipR = add(-1.8f, 0.15f, 0.1f);
+  int FtL = add(lerpf(-5.3f, -0.1f, lg), -0.14f - 0.2f * lg, lerpf(0.3f, -4.0f, lg));
+  int FtR = add(lerpf(-5.3f, 0.2f, lg), 0.14f + 0.2f * lg, lerpf(0.3f, -3.9f, lg));
+  int KnL = add(lerpf(-3.5f, -1.5f, lg), -0.15f, lerpf(0.2f, -2.0f, lg)), KnR = add(lerpf(-3.5f, -1.3f, lg), 0.15f, lerpf(0.2f, -1.9f, lg));
   // Wings.
-  int Sh[2], Q1[2], El[2], Q2[2], Wr[2], Q3[2], M1[2], M2[2], M3[2], Pb[2][6], Pt[2][5];
+  const int NSEC = 3;
+  int Sh[2], Q1[2], El[2], Q2[2], Wr[2], Q3[2], L1[2], L2[2], L3[2], M1[2], M2[2], M3[2], Pb[2][7], Pn[2][6], Pt[2][6];
+  int Sb[2][2][NSEC + 1], St[2][2][NSEC];
+  int w0[2], w1[2]; // each wing's vertex range, for folding
   for (int w = 0; w < 2; w++) {
     float s = w ? 1.0f : -1.0f;
-    Sh[w] = add(0.55f, s * 0.6f, 0.68f);
-    Q1[w] = add(-1.8f, s * 0.65f, -0.1f);
-    El[w] = add(0.2f, s * 3.4f, 0.8f + wa);
-    Q2[w] = add(-2.4f, s * 3.5f, 0.0f + wa);
-    Wr[w] = add(0.55f, s * 5.6f * fold, 0.9f + wb);
-    Q3[w] = add(-2.1f, s * 5.9f * fold, 0.1f + wb);
-    // Midpoints across the chord: pale coverts in front, grey behind.
-    auto mid = [&](int a, int c) { return add((V[a][0] + V[c][0]) / 2, (V[a][1] + V[c][1]) / 2, (V[a][2] + V[c][2]) / 2); };
-    M1[w] = mid(Sh[w], Q1[w]); M2[w] = mid(El[w], Q2[w]); M3[w] = mid(Wr[w], Q3[w]);
-    // Five primaries: bases along the wrist's trailing line, tips fanned
-    // from pointing outward to pointing back.
-    for (int k = 0; k <= 5; k++) {
-      float t = k / 5.0f;
-      Pb[w][k] = add(lerpf(0.55f, -2.1f, t), s * lerpf(5.6f, 5.9f, t) * fold, lerpf(0.9f, 0.1f, t) + wb);
+    w0[w] = nv;
+    Sh[w] = add(0.5f, s * 0.55f, 0.62f);
+    Q1[w] = add(-1.7f, s * 0.6f, -0.05f);
+    El[w] = add(0.3f, s * 3.3f, 0.75f + b * 0.9f - bow * 0.2f);
+    Q2[w] = add(-2.5f, s * 3.4f, 0.0f + b * 0.9f - bow * 0.2f);
+    Wr[w] = add(0.6f, s * 5.7f * fw, 0.85f + b * 1.9f - bow * 0.9f);
+    Q3[w] = add(-2.2f, s * 6.0f * fw, 0.05f + b * 1.9f - bow * 0.9f);
+    // Across the chord: a whitish leading edge, ash coverts, slate behind.
+    L1[w] = mixP(Sh[w], Q1[w], 0.16f); L2[w] = mixP(El[w], Q2[w], 0.16f); L3[w] = mixP(Wr[w], Q3[w], 0.16f);
+    M1[w] = mixP(Sh[w], Q1[w], 0.5f); M2[w] = mixP(El[w], Q2[w], 0.5f); M3[w] = mixP(Wr[w], Q3[w], 0.5f);
+    // The trailing edge of the secondaries: a row of rounded feather ends.
+    for (int g = 0; g < 2; g++) {
+      int a = g ? Q2[w] : Q1[w], c = g ? Q3[w] : Q2[w];
+      for (int k = 0; k <= NSEC; k++) Sb[w][g][k] = mixP(a, c, k / (float)NSEC);
+      for (int k = 0; k < NSEC; k++) {
+        int m = mixP(a, c, (k + 0.5f) / NSEC);
+        V[m][0] -= 0.45f;
+        V[m][2] -= 0.05f;
+        St[w][g][k] = m;
+      }
     }
-    for (int k = 0; k < 5; k++) {
-      float a = lerpf(0.18f, 1.15f, k / 4.0f), len = lerpf(3.3f, 2.3f, k / 4.0f);
+    // Six primaries: bases along the hand's trailing line, tips fanned from
+    // pointing outward to pointing back, drooping at the ends.
+    for (int k = 0; k <= 6; k++) {
+      float t = k / 6.0f;
+      Pb[w][k] = add(lerpf(0.6f, -2.2f, t), s * lerpf(5.7f, 6.0f, t) * fw, lerpf(0.85f, 0.05f, t) + b * 1.9f - bow * 0.9f);
+    }
+    // The primaries overlap at their bases and part toward the tips: the fingers.
+    for (int k = 0; k < 6; k++) Pn[w][k] = mixP(Pb[w][k], Pb[w][k + 1], 0.9f);
+    // A covert row over the feathers' bases closes the hand.
+    for (int k = 0; k < 6; k++) {
+      float a = lerpf(0.15f, 1.0f, k / 5.0f), len = lerpf(2.7f, 1.8f, k / 5.0f);
       float bx = V[Pb[w][k]][0], by = V[Pb[w][k]][1];
-      Pt[w][k] = add(bx - sinf(a) * len, by + s * cosf(a) * len * fold, V[Pb[w][k]][2] + (wc - wb) * (1 - k * 0.12f) - 0.15f);
+      Pt[w][k] = add(bx - sinf(a) * len, by + s * cosf(a) * len * fw,
+                     V[Pb[w][k]][2] + b * 0.9f * (1 - k * 0.12f) - 0.2f - bow * 0.8f * (1 - k * 0.1f));
+    }
+    w1[w] = nv;
+  }
+  // Folding: each wing point swings back along the body.
+  if (P.fold > 0) {
+    for (int w = 0; w < 2; w++) {
+      float s = w ? 1.0f : -1.0f;
+      for (int i = w0[w]; i < w1[w]; i++) {
+        float d = fabsf(V[i][1]);
+        float fx = 0.5f - d * 0.6f + (V[i][0] - 0.5f) * 0.18f, fy = s * (0.6f + d * 0.03f), fz = 0.7f + (V[i][2] - 0.6f) * 0.1f;
+        V[i][0] = lerpf(V[i][0], fx, P.fold); V[i][1] = lerpf(V[i][1], fy, P.fold); V[i][2] = lerpf(V[i][2], fz, P.fold);
+      }
     }
   }
-  float sx[64], sy[64], sz[64], wx[64], wy[64], wz[64];
-  float cbk = cosf(bank), sbk = sinf(bank), cp = cosf(pitch), sp = sinf(pitch), cyw = cosf(yaw), syw = sinf(yaw);
-  for (int i = 0; i < nv; i++) {
-    float x = V[i][0] * S, y = V[i][1] * S, z = V[i][2] * S;
+  // To the world (and, for the reflection, mirrored in the water).
+  float sx[160], sy[160], sz[160], wx[160], wy[160], wz[160];
+  float cbk = cosf(bank), sbk = sinf(bank), cp = cosf(pitch), spt = sinf(pitch), cyw = cosf(yaw), syw = sinf(yaw);
+  auto toWorld = [&](float x, float y, float z, float &ox, float &oy, float &oz) {
     float y1 = y * cbk - z * sbk, z1 = y * sbk + z * cbk;
-    float x2 = x * cp - z1 * sp, z2 = x * sp + z1 * cp;
-    wx[i] = cx + x2 * cyw - y1 * syw;
-    wy[i] = cy + x2 * syw + y1 * cyw;
-    wz[i] = cz + z2;
+    float x2 = x * cp - z1 * spt, z2 = x * spt + z1 * cp;
+    ox = x2 * cyw - y1 * syw; oy = x2 * syw + y1 * cyw; oz = z2;
+  };
+  float ux, uy, uz; // the heron's up, in the world
+  toWorld(0, 0, 1, ux, uy, uz);
+  if (mirror) uz = -uz;
+  for (int i = 0; i < nv; i++) {
+    float ox, oy, oz;
+    toWorld(V[i][0] * S, V[i][1] * S, V[i][2] * S, ox, oy, oz);
+    wx[i] = cx + ox; wy[i] = cy + oy; wz[i] = cz + oz;
+    if (mirror) wz[i] = 2 * SEA - wz[i];
     if (!project(wx[i], wy[i], wz[i], sx[i], sy[i], sz[i])) return;
   }
-  for (int w = 0; w < 2; w++) { int t = Pt[w][0]; s_tip[w][0] = wx[t]; s_tip[w][1] = wy[t]; s_tip[w][2] = wz[t]; }
-  // The legs first: they trail behind and below everything else.
-  uint16_t leg = rgb(0x4a3426);
+  if (!mirror)
+    for (int w = 0; w < 2; w++) { int t = Pt[w][0]; s_tip[w][0] = wx[t]; s_tip[w][1] = wy[t]; s_tip[w][2] = wz[t]; }
+  // Colours: top side, under side.
+  enum : uint8_t { K_LEAD, K_COV, K_SEC, K_PRI, K_BACK, K_BELLY, K_NECK, K_NECKS, K_CROWN, K_BILL, K_TAIL, K_N };
+  static const uint32_t TOPC[K_N] = {0xe2e6ec, 0xa6afbd, 0x5c6576, 0x3a404c, 0x96a0ae, 0xe4e6e8, 0xf2f2f0, 0xd4d7dc, 0x15171c, 0xe8b030, 0x8a94a2};
+  static const uint32_t BOTC[K_N] = {0xe8ecf0, 0xc8ced8, 0x8b94a3, 0x3c414c, 0xb4bcc6, 0xe4e6e8, 0xf2f2f0, 0xd4d7dc, 0x15171c, 0xe8b030, 0xa8b0bc};
+  // Legs first: they trail behind and below everything else.
+  uint16_t leg = rgb(0x8a6c3c);
   for (int k = 0; k < 2; k++) {
-    int h = k ? HipR : HipL, f = k ? FtR : FtL;
-    float w = clampf(0.6f * SCALE / sz[h] / 6, 0.5f, 1.1f);
-    line(sx[h], sy[h], sx[f], sy[f], w, leg);
-    line(sx[f], sy[f], sx[f] + (sx[f] - sx[h]) * 0.06f, sy[f] + (sy[f] - sy[h]) * 0.06f + 0.6f, w * 1.4f, leg);
+    int h = k ? HipR : HipL, kn = k ? KnR : KnL, f = k ? FtR : FtL;
+    float w = clampf(0.55f * SCALE / sz[h] / 6, 0.35f, 1.0f);
+    line(sx[h], sy[h], sx[kn], sy[kn], w * 1.2f, leg, alpha);
+    line(sx[kn], sy[kn], sx[f], sy[f], w, leg, alpha);
+    // Toes.
+    float dx = sx[f] - sx[kn], dy = sy[f] - sy[kn];
+    for (int t = -1; t <= 1; t++)
+      line(sx[f], sy[f], sx[f] + dx * 0.12f + t * dy * 0.06f, sy[f] + dy * 0.12f - t * dx * 0.06f, w * 0.7f, leg, alpha);
   }
-  struct T { int a, b, c; uint32_t col; bool feather; float d; };
-  const uint32_t COV = 0xe6eaf0, SEC = 0xa4b0c2, PRI = 0x4a5670, TOP = 0xd2d8e0, BELLY = 0xf4f4f2, NECK = 0xf2f2f0,
-                 CROWN = 0x16181e, BILL = 0xf2a428, TAIL = 0x96a0b0, PATCH = 0xffffff;
-  static T tri[96];
+  struct T { uint8_t a, b, c, k; float d; };
+  static T tri[160];
   int nt = 0;
-  auto tr = [&](int a, int b2, int c, uint32_t col, bool f = false) { tri[nt++] = {a, b2, c, col, f, 0}; };
+  auto tr = [&](int a, int b2, int c, uint8_t k) { tri[nt++] = {(uint8_t)a, (uint8_t)b2, (uint8_t)c, k, 0}; };
   for (int w = 0; w < 2; w++) {
-    tr(Sh[w], El[w], M2[w], COV); tr(Sh[w], M2[w], M1[w], COV);    // inner wing, front
-    tr(M1[w], M2[w], Q2[w], SEC); tr(M1[w], Q2[w], Q1[w], SEC);    // and back
-    tr(El[w], Wr[w], M3[w], COV); tr(El[w], M3[w], M2[w], COV);    // outer wing, front
-    tr(M2[w], M3[w], Q3[w], SEC); tr(M2[w], Q3[w], Q2[w], SEC);    // and back
-    tr(Wr[w], Pb[w][1], El[w], PATCH);                              // the white wrist
-    for (int k = 0; k < 5; k++) tr(Pb[w][k], Pb[w][k + 1], Pt[w][k], PRI, true);
+    tr(Sh[w], El[w], L2[w], K_LEAD); tr(Sh[w], L2[w], L1[w], K_LEAD);   // inner wing: leading edge,
+    tr(L1[w], L2[w], M2[w], K_COV); tr(L1[w], M2[w], M1[w], K_COV);     // coverts,
+    tr(M1[w], M2[w], Q2[w], K_SEC); tr(M1[w], Q2[w], Q1[w], K_SEC);     // secondaries
+    tr(El[w], Wr[w], L3[w], K_LEAD); tr(El[w], L3[w], L2[w], K_LEAD);   // outer wing likewise
+    tr(L2[w], L3[w], M3[w], K_COV); tr(L2[w], M3[w], M2[w], K_COV);
+    tr(M2[w], M3[w], Q3[w], K_SEC); tr(M2[w], Q3[w], Q2[w], K_SEC);
+    for (int g = 0; g < 2; g++)
+      for (int k = 0; k < NSEC; k++) tr(Sb[w][g][k], Sb[w][g][k + 1], St[w][g][k], K_SEC);
+    for (int k = 0; k < 6; k++) tr(Pb[w][k], Pn[w][k], Pt[w][k], K_PRI);
   }
-  tr(C, Tp, SL, TOP); tr(C, Tp, SR, TOP); tr(Tp, Rp, SL, TOP); tr(Tp, Rp, SR, TOP);
-  tr(C, Bl, SL, BELLY); tr(C, Bl, SR, BELLY); tr(Bl, Rp, SL, BELLY); tr(Bl, Rp, SR, BELLY);
-  tr(Rp, TL, TC, TAIL); tr(Rp, TR, TC, TAIL);
-  tr(C, N1, NL, NECK); tr(C, N1, NR, NECK); tr(N1, N2, NL, NECK); tr(N1, N2, NR, NECK);
-  tr(N2, Hd, NL, NECK); tr(N2, Hd, NR, NECK);
-  tr(Hd, HT, HL, NECK); tr(Hd, HT, HR, NECK);
-  tr(HT, HL, BU, CROWN); tr(HT, HR, BU, CROWN);                    // the crown stripe
-  tr(HL, BT, Hd, BILL); tr(HR, BT, Hd, BILL);
+  tr(C, Tp, SL, K_BACK); tr(C, Tp, SR, K_BACK); tr(Tp, Rp, SL, K_BACK); tr(Tp, Rp, SR, K_BACK);
+  tr(C, Bl, SL, K_BELLY); tr(C, Bl, SR, K_BELLY); tr(Bl, Rp, SL, K_BELLY); tr(Bl, Rp, SR, K_BELLY);
+  tr(Rp, TL, TC, K_TAIL); tr(Rp, TR, TC, K_TAIL);
+  tr(C, N1, NL, K_NECKS); tr(C, N1, NR, K_NECKS); tr(N1, N2, NL, K_NECK); tr(N1, N2, NR, K_NECK);
+  tr(N2, Hd, NL, K_NECK); tr(N2, Hd, NR, K_NECK);
+  tr(Hd, HT, HL, K_NECK); tr(Hd, HT, HR, K_NECK);
+  tr(HT, HL, PL, K_CROWN); tr(HT, HR, PL, K_CROWN);                    // the stripe running into the plume
+  tr(HL, BT, BU, K_BILL); tr(HR, BT, BU, K_BILL); tr(HL, BT, Hd, K_BILL); tr(HR, BT, Hd, K_BILL);
   for (int i = 0; i < nt; i++) tri[i].d = sz[tri[i].a] + sz[tri[i].b] + sz[tri[i].c];
   for (int i = 1; i < nt; i++) // far to near
     for (int j = i; j > 0 && tri[j].d > tri[j - 1].d; j--) { T k = tri[j]; tri[j] = tri[j - 1]; tri[j - 1] = k; }
-  uint16_t edge = rgb(0x2c3446);
-  s_hardEdges = 1; // her triangles meet edge to edge
+  // Shade each triangle once.
+  static uint16_t col[160];
   for (int i = 0; i < nt; i++) {
     const T &t = tri[i];
     float ax = wx[t.b] - wx[t.a], ay = wy[t.b] - wy[t.a], az = wz[t.b] - wz[t.a];
     float bx = wx[t.c] - wx[t.a], by = wy[t.c] - wy[t.a], bz = wz[t.c] - wz[t.a];
     float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx, nl = sqrtf(nx * nx + ny * ny + nz * nz) + 1e-6f;
     nx /= nl; ny /= nl; nz /= nl;
+    // Which side faces the camera: the normal turned to the heron's up,
+    // against the way to the camera.
+    if (nx * ux + ny * uy + nz * uz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    float mx = (wx[t.a] + wx[t.b] + wx[t.c]) / 3, my = (wy[t.a] + wy[t.b] + wy[t.c]) / 3, mz = (wz[t.a] + wz[t.b] + wz[t.c]) / 3;
+    bool top = nx * (s_cam.x - mx) + ny * (s_cam.y - my) + nz * (s_cam.h - mz) >= 0;
     if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
-    float p[6] = {sx[t.a], sy[t.a], sx[t.b], sy[t.b], sx[t.c], sy[t.c]};
-    poly(p, 3, litColor(t.col, nx, ny, nz, 0));
-    if (t.feather) line(p[0], p[1], p[4], p[5], 0.5f, edge, 110); // each primary's leading edge
+    uint16_t c = litColor(top ? TOPC[t.k] : BOTC[t.k], nx, ny, nz, 0);
+    if (mirror) c = blend(c, rgb(W->haze), 70);
+    col[i] = c;
   }
-  s_hardEdges = 0;
+  for (int pass = mirror ? 1 : 0; pass < 2; pass++) {
+    Raster::smooth(pass == 1 && !mirror);
+    for (int i = 0; i < nt; i++) {
+      const T &t = tri[i];
+      float p[6] = {sx[t.a], sy[t.a], sx[t.b], sy[t.b], sx[t.c], sy[t.c]};
+      poly(p, 3, col[i], alpha);
+    }
+  }
+  Raster::smooth(true);
+  if (!mirror) {
+    // The plume.
+    line(sx[HT], sy[HT], sx[PL], sy[PL], 0.35f, rgb(0x15171c), 200);
+  }
+}
+
+// --- the heron and the water -------------------------------------------------------------
+//
+// Water is no longer the end of a flight. Low over it the heron glides and
+// her reflection follows her; skimming it (a few units up) feeds a little
+// wind back and leaves a wake of rings; a wingtip or a dip that touches it
+// throws up a splash and costs some wind. Only when the wind is gone does
+// she come down on it - gliding in, legs down, wings up, and standing in the
+// shallows. Each flight starts the same way in reverse: a take-off from the
+// water in a burst of spray, legs trailing as she climbs.
+
+static inline bool waterAt(float x, float y) { return heightAt((int)x, (int)y) <= SEA; }
+
+struct Ripple { float x, y, t, life, size; };
+static const int NRP = 24;
+static Ripple s_rip[NRP];
+static int s_ripNext = 0;
+struct Drop { float x, y, z, vx, vy, vz, t; };
+static const int NDROP = 48;
+static Drop s_drop[NDROP];
+static int s_dropNext = 0;
+
+static void addRipple(float x, float y, float size, float life = 1.6f) {
+  if (!waterAt(x, y)) return;
+  s_rip[s_ripNext] = {x, y, 0, life, size};
+  s_ripNext = (s_ripNext + 1) % NRP;
+}
+static void splash(float x, float y, int n, float power) {
+  if (!waterAt(x, y)) return;
+  for (int i = 0; i < n; i++) {
+    float a = frand() * 2 * PI_F, r = frange(0.3f, 1) * power;
+    s_drop[s_dropNext] = {x, y, (float)SEA + 0.2f, cosf(a) * r * 3, sinf(a) * r * 3, frange(6, 13) * power, 0};
+    s_dropNext = (s_dropNext + 1) % NDROP;
+  }
+  addRipple(x, y, 1.2f * power, 1.8f);
+}
+static void resetWater() {
+  for (Ripple &r : s_rip) r.life = 0;
+  for (Drop &d : s_drop) d.t = 9;
+}
+static void updateWater(float dt) {
+  for (Ripple &r : s_rip) if (r.t < r.life) r.t += dt;
+  for (Drop &d : s_drop) {
+    if (d.t > 2) continue;
+    d.t += dt;
+    d.x += d.vx * dt; d.y += d.vy * dt; d.z += d.vz * dt;
+    d.vz -= 30 * dt;
+    if (d.z < SEA) d.t = 9; // back in the water
+  }
+}
+// Rings on the water: circles on its plane, widening and fading.
+static void drawRipples() {
+  uint16_t lite = rgb(mixHex(W->haze, 0xffffff, 0.6f)), dark = rgb(mixHex(W->haze, 0x000000, 0.55f));
+  for (const Ripple &r : s_rip) {
+    if (r.t >= r.life || r.life <= 0) continue;
+    float f = r.t / r.life, rad = r.size * (0.6f + 5.0f * sqrtf(f));
+    uint8_t a = (uint8_t)(210 * (1 - f) * (1 - f));
+    if (a < 6) continue;
+    const int SEG = 20;
+    float px = 0, py = 0;
+    bool ok = false;
+    for (int k = 0; k <= SEG; k++) {
+      float ang = k * 2 * PI_F / SEG, x, y, z;
+      if (!project(r.x + cosf(ang) * rad, r.y + sinf(ang) * rad, SEA, x, y, z)) { ok = false; continue; }
+      if (ok && visibleAt(x, y, z)) {
+        line(px, py, x, y, 0.6f, lite, a);
+        line(px, py + 0.6f, x, y + 0.6f, 0.45f, dark, a / 2);
+      }
+      px = x; py = y; ok = true;
+    }
+  }
+}
+static void drawDrops() {
+  uint16_t c = rgb(0xf4f8ff);
+  for (const Drop &d : s_drop) {
+    if (d.t > 2) continue;
+    float x, y, z;
+    if (!project(d.x, d.y, d.z, x, y, z) || !visibleAt(x, y, z)) continue;
+    float r = clampf(0.5f * SCALE / z / 4, 0.25f, 1.2f);
+    circle(x, y, r, c, (uint8_t)(220 * clampf(1 - d.t, 0.2f, 1)));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,6 +1941,23 @@ static void newFlight() {
   s_x = bx; s_y = by;
   s_yaw = frand() * 2 * PI_F;
   s_alt = bestH + 44;
+  s_glide = s_fold = s_neck = s_stand = 0; s_legs = 0; s_takeoff = 0; s_landWater = false; s_skimNoted = false;
+  resetWater();
+  if (bestH <= SEA + 0.5f) {
+    // Standing in the water: she takes off the way the land is most open.
+    float bestA = s_yaw, bestTop = 1e9f;
+    for (int k = 0; k < 16; k++) {
+      float a = k * 2 * PI_F / 16, top = 0;
+      for (float d = 10; d <= 170; d += 16) top = fmaxf(top, groundAt(bx + cosf(a) * d, by + sinf(a) * d) - d * 0.35f);
+      for (float d = 8; d <= CAMB + 8; d += 8) top = fmaxf(top, groundAt(bx - cosf(a) * d, by - sinf(a) * d) - CAMU + 2);
+      if (top < bestTop) { bestTop = top; bestA = a; }
+    }
+    s_yaw = bestA;
+    s_alt = SEA + 3.2f;
+    s_takeoff = 1.6f;
+    s_legs = 1;
+    splash(s_x, s_y, 14, 1.0f);
+  }
   s_bank = 0; s_vz = 0; s_speed = s_story ? CHAPTERS[s_chapter].speed : 32; s_wind = 1; s_dist = 0;
   s_drain = s_story ? CHAPTERS[s_chapter].drain : 0.05f;
   s_wishes = 0; s_rings = 0; s_clock = 0; s_newBest = false;
@@ -2697,7 +1973,8 @@ static void newFlight() {
     spawnLanterns(px, py, s_ring[k].x, s_ring[k].y, pz, s_ring[k].z);
   }
   placeBoats();
-  s_cam = {s_x - cosf(s_yaw) * 22, s_y - sinf(s_yaw) * 22, s_alt + 8, s_yaw, 0, FH * 0.30f};
+  s_cam = {s_x - cosf(s_yaw) * CAMB, s_y - sinf(s_yaw) * CAMB, s_alt + CAMU, s_yaw, 0, FH * CAMH};
+  s_cam.h = fmaxf(s_cam.h, groundAt(s_cam.x, s_cam.y) + 3);
   resetLife();
 }
 
@@ -2736,6 +2013,9 @@ static void pilot(float &steer, bool &up, bool &down) {
   float clear = 0;
   for (float s = 10; s <= 90; s += 16) clear = fmaxf(clear, groundAt(s_x + cosf(s_yaw) * s, s_y + sinf(s_yaw) * s));
   want = fmaxf(want, clear + 30);
+#ifdef PC_SIM
+  if (s_simLow && clear <= SEA + 0.5f) want = SEA + 4;
+#endif
   up = s_alt < want - 2;
   down = s_alt > want + 3;
 }
@@ -2749,14 +2029,48 @@ static void updateFlight(float dt, bool control) {
   // Bank into the turn; the turn follows the bank, as on real wings.
   s_bank += (steer * 0.75f - s_bank) * fminf(1, dt * 4);
   s_yaw = wrapAng(s_yaw + s_bank * 1.5f * dt);
+  if (s_takeoff > 0) { s_takeoff -= dt; up = true; down = false; }
   float vzT = up ? 24 : down ? -28 : 0;
   if (s_wind <= 0 && vzT > -9) vzT = -9; // no wind: she can only glide down
   s_vz += (vzT - s_vz) * fminf(1, dt * 3);
   s_alt = fminf(s_alt + s_vz * dt, 245);
-  s_flap += dt * (up ? 6.5f : 3.4f);
+  bool overWater = waterAt(s_x, s_y);
+  float aboveWater = s_alt - SEA;
+  bool skim = overWater && aboveWater < 8;
+  // She beats her wings to climb and to hold height, and glides - wings
+  // out and bowed - coming down, skimming the water, or out of wind.
+  float glideT = s_takeoff <= 0 && (s_wind <= 0 || (!up && (s_vz < -3 || skim))) ? 1 : 0;
+  s_glide += (glideT - s_glide) * fminf(1, dt * 3);
+  s_flap += dt * (up ? 6.5f : 3.4f) * (1 - 0.85f * s_glide);
+  s_legs += ((s_takeoff > 0.6f ? 1.0f : 0.0f) - s_legs) * fminf(1, dt * 2.5f);
+  float pace = s_takeoff > 0 ? 1 - 0.45f * s_takeoff / 1.6f : 1; // slow off the water
   float px = s_x, py = s_y;
-  s_x += cosf(s_yaw) * s_speed * dt;
-  s_y += sinf(s_yaw) * s_speed * dt;
+  s_x += cosf(s_yaw) * s_speed * pace * dt;
+  s_y += sinf(s_yaw) * s_speed * pace * dt;
+  // The water round her: spray as she takes off, a wake as she skims, a
+  // ring wherever a wingtip touches.
+  s_wakeT -= dt; s_tipT -= dt;
+  if (overWater && aboveWater < 9 && s_wakeT <= 0) {
+    if (s_takeoff > 0) {
+      splash(s_x, s_y, 6, 0.8f);
+      for (int w = 0; w < 2; w++) addRipple(s_tip[w][0], s_tip[w][1], 0.9f);
+      s_wakeT = 0.16f;
+    } else {
+      addRipple(s_x - cosf(s_yaw) * 4, s_y - sinf(s_yaw) * 4, 0.7f + 0.08f * (9 - aboveWater), 1.4f);
+      s_wakeT = 0.14f;
+    }
+  }
+  for (int w = 0; w < 2; w++)
+    if (s_tipT <= 0 && s_tip[w][2] < SEA + 0.3f && waterAt(s_tip[w][0], s_tip[w][1])) {
+      splash(s_tip[w][0], s_tip[w][1], 4, 0.45f);
+      s_tipT = 0.25f;
+    }
+  // Skimming: the air pressed between wing and water carries her, and a
+  // little wind comes back.
+  if (control && s_mode == Mode::Play && skim && aboveWater > 1.2f && s_takeoff <= 0 && s_wind > 0) {
+    s_wind = fminf(1, s_wind + dt * 0.03f);
+    if (!s_skimNoted) { s_skimNoted = true; note("Skimming the water"); }
+  }
   s_dist += s_speed * dt;
   s_wind = control ? fmaxf(0, s_wind - dt * s_drain) : 1;
 
@@ -2851,20 +2165,60 @@ static void updateFlight(float dt, bool control) {
   if ((s_frameNo & 63) == 0) placeBoats();
   if (control && s_mode == Mode::Play) {
     float g = groundAt(s_x, s_y);
-    if (s_alt < g + 1.2f) crash(g <= SEA + 0.5f ? "She dipped into the water." : "She brushed the land.");
+    if (s_alt < g + 1.2f) {
+      if (g > SEA + 0.5f) crash("She brushed the land.");
+      else if (s_wind <= 0) { s_landWater = true; splash(s_x, s_y, 16, 1.1f); crash("She came down on the water."); }
+      else { // a dip: spray, a jolt, wet wings
+        splash(s_x, s_y, 14, 1.0f);
+        s_alt = g + 1.3f;
+        s_vz = 16;
+        s_wind = fmaxf(0, s_wind - 0.1f);
+        s_speed *= 0.93f;
+        s_shake = 0.2f;
+        RunAudio::fx(RunAudio::Bonk);
+        note("Splash! Wet wings");
+      }
+    }
   }
+}
+
+// Coming down on the water: she slows, drops her legs, raises her wings to
+// brake, stands in the shallows, folds her wings and lifts her head.
+static void landStep(float dt) {
+  float t = s_modeT;
+  s_speed *= expf(-dt * 2.2f);
+  s_x += cosf(s_yaw) * s_speed * dt;
+  s_y += sinf(s_yaw) * s_speed * dt;
+  s_alt += (SEA + 3.0f - s_alt) * fminf(1, dt * 3);
+  s_vz = 0;
+  s_bank *= expf(-dt * 4);
+  s_legs += (1 - s_legs) * fminf(1, dt * 5);
+  s_glide += (0 - s_glide) * fminf(1, dt * 4);
+  if (t < 0.9f) s_flap += (PI_F * 0.5f + 2 * PI_F * floorf(s_flap / (2 * PI_F)) - s_flap) * fminf(1, dt * 6); // wings up
+  s_fold += ((t > 0.7f ? 1.0f : 0.0f) - s_fold) * fminf(1, dt * 2.5f);
+  s_neck += ((t > 0.9f ? 1.0f : 0.0f) - s_neck) * fminf(1, dt * 2);
+  s_stand += (1 - s_stand) * fminf(1, dt * 2.5f);
+  float cy = s_yaw + 1.1f * fminf(1, t / 2.5f), k = fminf(1, dt * 1.5f);
+  s_cam.yaw += wrapAng(cy - s_cam.yaw) * k;
+  s_cam.x += (s_x - cosf(s_cam.yaw) * 19 - s_cam.x) * k;
+  s_cam.y += (s_y - sinf(s_cam.yaw) * 19 - s_cam.y) * k;
+  s_cam.h += (fmaxf(s_alt + 4, groundAt(s_cam.x, s_cam.y) + 3) - s_cam.h) * k;
+  s_cam.roll *= expf(-dt * 3);
+  s_cam.horizon += (FH * 0.36f - s_cam.horizon) * k;
+  s_wakeT -= dt;
+  if (s_wakeT <= 0) { addRipple(s_x + frange(-1, 1), s_y + frange(-1, 1), 0.8f, 2.2f); s_wakeT = t < 1 ? 0.12f : 0.7f; }
 }
 
 static void updateCamera(float dt) {
   float k = fminf(1, dt * 3.2f);
   s_cam.yaw = s_cam.yaw + wrapAng(s_yaw - s_cam.yaw) * k;
-  float tx = s_x - cosf(s_cam.yaw) * 22, ty = s_y - sinf(s_cam.yaw) * 22;
+  float tx = s_x - cosf(s_cam.yaw) * CAMB, ty = s_y - sinf(s_cam.yaw) * CAMB;
   s_cam.x += (tx - s_cam.x) * fminf(1, dt * 6);
   s_cam.y += (ty - s_cam.y) * fminf(1, dt * 6);
-  float th = fmaxf(s_alt + 8, groundAt(s_cam.x, s_cam.y) + 3);
+  float th = fmaxf(s_alt + CAMU, groundAt(s_cam.x, s_cam.y) + 3);
   s_cam.h += (th - s_cam.h) * fminf(1, dt * 5);
   s_cam.roll += (-s_bank * 0.45f - s_cam.roll) * fminf(1, dt * 4);
-  s_cam.horizon += (FH * 0.30f + s_vz * 0.35f - s_cam.horizon) * fminf(1, dt * 3);
+  s_cam.horizon += (FH * CAMH + s_vz * 0.35f - s_cam.horizon) * fminf(1, dt * 3);
   updateMotes(dt);
   updateFlocks(dt);
 }
@@ -2874,37 +2228,178 @@ static void updateCamera(float dt) {
 // ---------------------------------------------------------------------------
 
 static uint32_t s_usTerrain = 0, s_usThings = 0, s_usPresent = 0;
+static uint16_t *s_buf[2] = {nullptr, nullptr};
+static int s_cur = 0;
+
+// --- the full-size picture ---------------------------------------------------------------
+//
+// White Heron++ keeps the original's soft half-size land (228 x 140) but
+// shows it on a full-size picture (456 x 280): the land is enlarged with a
+// filter that keeps edges, then the heron, the rings, the lanterns and all
+// the text are drawn on top at full size with smooth edges. Two full-size
+// pictures in PSRAM: one goes out to the panel while the next is made.
+static const int SW = HalfRes::W, SH = HalfRes::H;
+static uint16_t *s_full[2] = {nullptr, nullptr};
+static int s_fullCur = 0;
+static uint16_t *s_fullFront = nullptr; // the finished picture to send
+static uint16_t *s_dmaRows[2] = {nullptr, nullptr}; // 8 panel rows each, for the fast bus
+static const int DROWS = 8;
+static bool s_dmaFast = false; // the row buffers are DMA-capable fast memory
+static uint32_t s_usUpscale = 0;
+
+static inline uint32_t sp565(uint32_t c) { return (c | (c << 16)) & 0x07E0F81F; }
+static inline uint16_t unsp(uint32_t s) { s &= 0x07E0F81F; return (uint16_t)(s | (s >> 16)); }
+// Rough brightness, for telling edges: 0..~250.
+static inline int luma565(uint32_t c) { return ((c >> 11) << 1) + ((c >> 5) & 63) * 2 + (c & 31); }
+
+// The land, twice the size. Each frame pixel P becomes four screen pixels;
+// each of them is half a smooth (bilinear) blend of P and its neighbours
+// toward that corner and half a sharp pick: P, or the neighbour on both
+// sides of the corner when those two agree and differ from the others (a
+// diagonal edge, as in Scale2x). Smooth slopes stay smooth, the edges of
+// hills against the sky become clean diagonal lines rather than steps.
+static void upscaleRows(int y0, int y1) {
+  const int T = 14; // brightness difference that counts as an edge
+  for (int y = y0; y < y1; y++) {
+    const uint16_t *rU = s_frame + (y > 0 ? y - 1 : 0) * FW, *rP = s_frame + y * FW, *rD = s_frame + (y < FH - 1 ? y + 1 : y) * FW;
+    uint16_t *o0 = s_full[s_fullCur] + (2 * y) * SW, *o1 = o0 + SW;
+    uint32_t cl = rP[0], cul = rU[0], cdl = rD[0];
+    uint32_t P = rP[0], U = rU[0], D = rD[0];
+    for (int x = 0; x < FW; x++) {
+      int xr = x < FW - 1 ? x + 1 : x;
+      uint32_t R = rP[xr], UR = rU[xr], DR = rD[xr];
+      uint32_t sP = sp565(P), sU = sp565(U), sD = sp565(D), sL = sp565(cl), sR = sp565(R);
+      uint32_t p9 = sP * 9;
+      int lP = luma565(P), lU = luma565(U), lD = luma565(D), lL = luma565(cl), lR = luma565(R);
+      bool eUL = abs(lU - lL) < T, eUR = abs(lU - lR) < T, eDL = abs(lD - lL) < T, eDR = abs(lD - lR) < T;
+      bool dU = abs(lU - lP) >= T, dD = abs(lD - lP) >= T;
+      // Sharp picks (Scale2x with a tolerance).
+      uint32_t k0 = (eUL && dU && !eUR && !eDL) ? sU : sP;
+      uint32_t k1 = (eUR && dU && !eUL && !eDR) ? sU : sP;
+      uint32_t k2 = (eDL && dD && !eDR && !eUL) ? sD : sP;
+      uint32_t k3 = (eDR && dD && !eDL && !eUR) ? sD : sP;
+      // Smooth blends: 9/16 P, 3/16 each side, 1/16 the corner.
+      uint32_t b0 = p9 + (sU + sL) * 3 + sp565(cul);
+      uint32_t b1 = p9 + (sU + sR) * 3 + sp565(UR);
+      uint32_t b2 = p9 + (sD + sL) * 3 + sp565(cdl);
+      uint32_t b3 = p9 + (sD + sR) * 3 + sp565(DR);
+      o0[2 * x] = unsp((b0 + (k0 << 4)) >> 5);
+      o0[2 * x + 1] = unsp((b1 + (k1 << 4)) >> 5);
+      o1[2 * x] = unsp((b2 + (k2 << 4)) >> 5);
+      o1[2 * x + 1] = unsp((b3 + (k3 << 4)) >> 5);
+      cl = P; cul = U; cdl = D;
+      P = R; U = UR; D = DR;
+    }
+  }
+}
+
+// On the second core: send the last finished picture to the panel, turned
+// to the panel's portrait rows (a screen column each).
+static void presentFull(const uint16_t *pic) {
+  const bool flipped = s_gfx->flipped();
+#ifndef PC_SIM
+  Arduino_ESP32QSPI *bus = HalfRes::fastBus();
+  if (bus && s_dmaFast) {
+    Arduino_TFT *tft = static_cast<Arduino_TFT *>(s_panel);
+    tft->startWrite();
+    tft->writeAddrWindow(0, 0, SH, SW);
+    bus->pixelsBegin();
+    int k = 0;
+    for (int py0 = 0; py0 < SW; py0 += DROWS, k ^= 1) {
+      uint16_t *rows = s_dmaRows[k];
+      // Panel row py is screen column (flipped ? py : SW-1-py), read top to
+      // bottom (bottom to top when flipped); 8 columns at once so each
+      // screen row is read in one short run.
+      for (int ly = 0; ly < SH; ly++) {
+        const uint16_t *src = pic + ly * SW;
+        int px = flipped ? SH - 1 - ly : ly;
+        for (int r = 0; r < DROWS; r++) {
+          int py = py0 + r;
+          uint32_t c = src[flipped ? py : SW - 1 - py];
+          rows[r * SH + px] = (uint16_t)((c >> 8) | (c << 8));
+        }
+      }
+      bus->pixelsQueue(rows, DROWS * SH); // goes out while the next is filled
+    }
+    bus->pixelsEnd();
+    tft->endWrite();
+    return;
+  }
+#endif
+  uint16_t *rows = s_dmaRows[0];
+  if (!rows) return;
+  for (int py0 = 0; py0 < SW; py0 += DROWS) {
+    for (int ly = 0; ly < SH; ly++) {
+      const uint16_t *src = pic + ly * SW;
+      int px = flipped ? SH - 1 - ly : ly;
+      for (int r = 0; r < DROWS; r++) {
+        int py = py0 + r;
+        rows[r * SH + px] = src[flipped ? py : SW - 1 - py];
+      }
+    }
+    s_panel->draw16bitRGBBitmap(0, py0, rows, SH, DROWS);
+  }
+}
+
+static void presentJob(int, int) {
+  uint32_t t = micros();
+  presentFull(s_fullFront);
+  s_usPresent += micros() - t;
+}
 
 static void drawWorld() {
   uint32_t t0 = micros();
-  skyPrepare();
-  drawTerrain(); // the strips' equations, on both cores
-  startBandsEarly();
+  drawSky();
+  drawTerrain();
+  // The land is drawn and the second core is free again: it sends the last
+  // frame to the panel while this one finishes this frame.
+  if (s_fullFront) runAsync(presentJob);
+  drawReflections();
   uint32_t t1 = micros();
+  // Soft things stay in the half-size land: smoke and the heron's shadow.
   drawSmoke();
+  float gz = groundAt(s_x, s_y), ssx, ssy, szc;
+  // (Over water her reflection takes the shadow's place.)
+  if (s_mode != Mode::Dying && gz > SEA + 0.5f && project(s_x, s_y, gz, ssx, ssy, szc)) {
+    float r = 5.5f * SCALE / szc;
+    float a = clampf(1 - (s_alt - gz) / 90, 0.15f, 0.6f);
+    ellipse(ssx, ssy, r, r * 0.32f, rgb(0x000000), (uint8_t)(110 * a));
+  }
+  // The land, enlarged to the full-size picture...
+  uint32_t tu = micros();
+  upscaleRows(0, FH);
+  s_usUpscale += micros() - tu;
+  // ...and everything else drawn on it at full size, with smooth edges, in
+  // the same frame coordinates as before.
+  target(s_full[s_fullCur], SW, SH);
+  setScale(2);
+  Raster::smooth(true);
+  s_txtK = 2;
+  drawSunGlow();
   for (const Boat &b : s_boat) if (b.on) drawBoat(b);
   drawFlocks();
   if (s_mode != Mode::Ending)
     for (const Ring &g : s_ring) if (g.on) drawRing(g);
   for (const Lantern &l : s_lan) if (l.on) drawLantern(l);
   drawMotes();
-  float gz = groundAt(s_x, s_y), ssx, ssy, szc;
-  if (s_mode != Mode::Dying && project(s_x, s_y, gz, ssx, ssy, szc)) {
-    float r = 5.5f * SCALE / szc;
-    float a = clampf(1 - (s_alt - gz) / 90, 0.15f, 0.6f);
-    ellipse(ssx, ssy, r, r * 0.32f, rgb(0x000000), (uint8_t)(110 * a));
-  }
   bool flying = s_mode == Mode::Play || s_mode == Mode::Ending || s_mode == Mode::Clear;
   float trail = flying ? fminf(1, clampf((fabsf(s_bank) - 0.3f) * 2.2f, 0, 1) + 0.6f * clampf((-s_vz - 14) / 14, 0, 1)) : 0;
   drawTrails(trail);
-  float tum = s_mode == Mode::Dying ? s_modeT : 0;
-  drawHeron(s_x, s_y, s_alt - tum * tum * 8, s_yaw + tum * 3, s_bank + tum * 5, -s_vz * 0.012f + tum * 2, s_flap);
+  float tum = s_mode == Mode::Dying && !s_landWater ? s_modeT : 0;
+  HeronPose hp;
+  hp.flap = s_flap; hp.glide = s_glide; hp.fold = s_fold; hp.legs = s_legs; hp.neck = s_neck;
+  float hz = s_alt - tum * tum * 8, hyaw = s_yaw + tum * 3, hbank = s_bank + tum * 5;
+  float hpitch = clampf(s_vz * 0.012f, -0.35f, 0.35f) + tum * 2 + s_stand * 0.6f;
+  drawRipples();
+  if (waterAt(s_x, s_y) && hz - SEA < 45) // her reflection, fading with height
+    drawHeron(s_x, s_y, hz, hyaw, hbank, hpitch, hp, true, (uint8_t)(130 * (1 - (hz - SEA) / 45)));
+  drawHeron(s_x, s_y, hz, hyaw, hbank, hpitch, hp);
+  drawDrops();
   pushTrail();
   drawFlare();
   static uint32_t lastUs = 0;
   uint32_t nowUs = micros();
   float dt = lastUs ? clampf((nowUs - lastUs) / 1e6f, 0, 0.1f) : 0.03f;
-  if (s_benchFix) dt = 1 / 30.0f;
   lastUs = nowUs;
   float rush = s_mode == Mode::Play ? clampf((-s_vz - 10) / 18, 0, 1) * 0.8f + s_boost * 0.7f : 0;
   drawStreaks(rush, dt);
@@ -2942,8 +2437,12 @@ static uint32_t storyTotal() {
 }
 
 static void render() {
+  waitAsync(); // the picture about to be drawn into may still be going out
+  target(s_frame, FW, FH);
+  setScale(1);
+  Raster::smooth(false);
+  s_txtK = 1;
   s_frameNo++;
-  listReset();
   Cam saved = s_cam;
   if (s_shake > 0) { // a jolt: a ring, a crash
     float k = s_shake * s_shake * 10;
@@ -2956,7 +2455,7 @@ static void render() {
   switch (s_mode) {
     case Mode::Title: {
       txtC(FW / 2, 10, "WHITE", 2, rgb(0xfff4e4));
-      txtC(FW / 2, 28, "HERON", 3, rgb(0xf2a428));
+      txtC(FW / 2, 28, "HERON++", 3, rgb(0xf2a428));
       int ns = storyItems();
       bool story = s_sel < ns;
       roundRect(18, FH - 44, FW - 36, 36, 6, rgb(0x0a0a18), 150);
@@ -2993,7 +2492,7 @@ static void render() {
                       "Each year people light paper lanterns and let them go, each one a wish. The white heron "
                       "gathers them on her way home across four lands.", 34, rgb(0xf4ecdc));
         y = wrapC(FW / 2, y + 4, "Ride the rings of wind; they keep her aloft. Every lantern is a wish.", 34, rgb(0xc8d8f0));
-        wrapC(FW / 2, y + 4, "LEFT/RIGHT turn, UP/DOWN climb and dive. Never touch water or land.", 34, rgb(0xc8d8f0));
+        wrapC(FW / 2, y + 4, "LEFT/RIGHT turn, UP/DOWN climb and dive. Skim the water, never touch the land.", 34, rgb(0xc8d8f0));
         txtC(FW / 2, FH - 18, "SELECT go", 1, rgb(0xffd890));
       }
       break;
@@ -3060,10 +2559,11 @@ static void render() {
       break;
     }
   }
-  // The picture is described: make it band by band on both cores, and send.
-  uint32_t t2 = micros();
-  renderBands(true);
-  s_usPresent += micros() - t2;
+  // The picture is done: it goes out (on the second core, once the next
+  // frame's land is drawn) while the next one is made in the other buffer.
+  s_front = s_frame;
+  s_fullFront = s_full[s_fullCur];
+  s_fullCur ^= 1;
 }
 
 static void buildWorld(int which, int tod) {
@@ -3072,7 +2572,7 @@ static void buildWorld(int which, int tod) {
   makeWorld(which, tod);
   makeSkyTables();
   s_built = true;
-  Serial.printf("Crane+: %s (%s) made in %lu ms\n", W->name, TOD_NAME[tod], (unsigned long)(millis() - t0));
+  Serial.printf("Crane++: %s (%s) made in %lu ms\n", W->name, TOD_NAME[tod], (unsigned long)(millis() - t0));
   newFlight();
 }
 
@@ -3102,81 +2602,77 @@ static void toTitle() {
 // Public
 // ---------------------------------------------------------------------------
 
-static void freeAll() {
-  heap_caps_free(s_mem); s_mem = nullptr;
-  heap_caps_free(s_mip1); s_mip1 = nullptr;
-  heap_caps_free(s_mip2); s_mip2 = nullptr;
-  heap_caps_free(s_map); s_map = nullptr;
-  heap_caps_free(s_clouds); s_clouds = nullptr;
-  heap_caps_free(s_ray); s_ray = nullptr;
-  heap_caps_free(s_rayN); s_rayN = nullptr;
-  heap_caps_free(s_ops); s_ops = nullptr;
-  heap_caps_free(s_fpool); s_fpool = nullptr;
-  heap_caps_free(s_cpool); s_cpool = nullptr;
-  heap_caps_free(s_skyTab); s_skyTab = nullptr;
-  for (uint16_t *&b : s_port) { heap_caps_free(b); b = nullptr; }
-  s_skyFor = 0;
-}
-
-static void *slowAlloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
-static void *anyAlloc(size_t n) {
-  void *q = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  return q ? q : slowAlloc(n);
+// Fast internal memory only if plenty is left for everything else.
+static void *fastOnly(size_t n) {
+#ifndef PC_SIM
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < n + 20 * 1024) return nullptr;
+#endif
+  return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   if (s_active) return true;
   s_gfx = gfx;
   s_panel = panel;
+  const size_t FB = (size_t)FW * FH * 2;
+  s_buf[0] = (uint16_t *)heap_caps_malloc(FB, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s_buf[0]) s_buf[0] = (uint16_t *)heap_caps_malloc(FB, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_depth = (uint8_t *)heap_caps_malloc((size_t)FW * FH, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s_depth) s_depth = (uint8_t *)heap_caps_malloc((size_t)FW * FH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s_mem) s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_map = (uint32_t *)heap_caps_malloc((size_t)N * N * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_clouds = (uint8_t *)heap_caps_malloc(CW * CH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_mip1 = (uint32_t *)heap_caps_malloc((size_t)N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  // The second frame (sending one while drawing the other) and the far map
+  // go in fast memory when there's room; without them it all still works.
 #ifndef PC_SIM
-  Serial.printf("Crane+: internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+  Serial.printf("Crane++: internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #endif
-  // The second core's task first: its stack needs a block of fast memory,
-  // and without it everything would run on this core alone.
+  // The two full-size pictures (PSRAM) and the rows sent from them (fast
+  // DMA memory when there is room).
+  s_buf[1] = nullptr;
+  for (int k = 0; k < 2; k++) s_full[k] = (uint16_t *)heap_caps_malloc((size_t)SW * SH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_dmaFast = true;
+  for (int k = 0; k < 2; k++) s_dmaRows[k] = (uint16_t *)heap_caps_malloc(DROWS * SH * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!s_dmaRows[0] || !s_dmaRows[1]) {
+    heap_caps_free(s_dmaRows[0]); heap_caps_free(s_dmaRows[1]);
+    s_dmaRows[1] = nullptr;
+    s_dmaRows[0] = (uint16_t *)heap_caps_malloc(DROWS * SH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_dmaFast = false;
+  }
+  if (!s_full[0] || !s_full[1] || !s_dmaRows[0]) {
+    for (int k = 0; k < 2; k++) { heap_caps_free(s_full[k]); s_full[k] = nullptr; heap_caps_free(s_dmaRows[k]); s_dmaRows[k] = nullptr; }
+    heap_caps_free(s_buf[0]); s_buf[0] = nullptr; // so the check below gives up cleanly
+  }
+  s_fullCur = 0;
+  s_fullFront = nullptr;
+  bool mipFast = (s_mip2 = (uint32_t *)fastOnly((size_t)N * N / 4)) != nullptr;
+  if (!s_mip2) s_mip2 = (uint32_t *)heap_caps_malloc((size_t)N * N / 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_buf[0] || !s_depth || !s_map || !s_clouds || !s_mip1 || !s_mip2 || !s_mem) {
+    heap_caps_free(s_mem); s_mem = nullptr;
+    heap_caps_free(s_mip1); s_mip1 = nullptr;
+    heap_caps_free(s_mip2); s_mip2 = nullptr;
+    heap_caps_free(s_buf[0]); heap_caps_free(s_buf[1]); s_buf[0] = s_buf[1] = nullptr;
+    heap_caps_free(s_depth); s_depth = nullptr;
+    heap_caps_free(s_map); s_map = nullptr;
+    heap_caps_free(s_clouds); s_clouds = nullptr;
+    Serial.println("Crane: not enough memory");
+    return false;
+  }
+  Serial.printf("Crane++: send rows %s, far map %s\n", s_dmaFast ? "DMA" : "PSRAM (slow path)", mipFast ? "in fast memory" : "in PSRAM");
+  s_cur = 0;
+  s_frame = s_buf[0];
+  s_front = nullptr;
 #ifndef PC_SIM
   if (!s_worker) {
     s_go = xSemaphoreCreateBinary();
     s_done = xSemaphoreCreateBinary();
-    xTaskCreatePinnedToCore(workerTask, "craneplus3d", 10240, nullptr, 2, &s_worker, 0);
-    if (!s_worker) Serial.println("Crane+: no second core task - one core only");
+    xTaskCreatePinnedToCore(workerTask, "cranepp3d", 6144, nullptr, 2, &s_worker, 0);
   }
 #endif
-  s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!s_mem) s_mem = (Mem *)heap_caps_calloc(1, sizeof(Mem), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  s_skyTab = (uint16_t *)anyAlloc(SKYN * 2);
-  // The send buffers: DMA-capable fast memory lets the bus send straight
-  // from them; otherwise PSRAM and the slower copying path.
-  bool dma = true;
-  for (uint16_t *&b : s_port) {
-    b = (uint16_t *)heap_caps_malloc((size_t)SH * BW * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!b) { dma = false; b = (uint16_t *)slowAlloc((size_t)SH * BW * 2); }
-  }
-(void)dma;
-#ifndef PC_SIM
-  s_bus = dma ? HalfRes::fastBus() : nullptr;
-  Serial.printf("Crane+: send path %s\n", s_bus ? "DMA" : "copying");
-
-#endif
-  s_map = (uint32_t *)slowAlloc((size_t)N * N * 4);
-  s_clouds = (uint8_t *)anyAlloc(CW * CH);
-  s_mip1 = (uint32_t *)slowAlloc((size_t)N * N);
-  s_mip2 = (uint32_t *)slowAlloc((size_t)N * N / 4);
-  s_ray = (RKnot *)slowAlloc(sizeof(RKnot) * FW * MAXK);
-  s_rayN = (uint8_t *)anyAlloc(FW);
-  s_ops = (Op *)slowAlloc(sizeof(Op) * MAXOPS);
-  s_fpool = (float *)slowAlloc(sizeof(float) * MAXF);
-  s_cpool = (char *)slowAlloc(MAXCH);
-  bool ok = s_mem && s_skyTab && s_map && s_clouds && s_mip1 && s_mip2 && s_ray && s_rayN && s_ops &&
-            s_fpool && s_cpool;
-  for (uint16_t *b : s_port) ok = ok && b;
-  if (!ok) {
-    freeAll();
-    Serial.println("Crane+: not enough memory");
-    return false;
-  }
-  memset(s_rayN, 0, FW);
-  s_prefs.begin("craneplus", false);
+  s_prefs.begin("cranepp", false);
   for (int i = 0; i < 4; i++) {
     char k[3] = {'b', (char)('0' + i), 0};
     s_best[i] = s_prefs.getUInt(k, 0);
@@ -3198,13 +2694,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   s_auto = false;
   setMode(Mode::Title);
   s_exit = false;
-  bool audioOk = RunAudio::start();
-#ifndef PC_SIM
-  Serial.printf("Crane+: audio %s; internal free %u, largest %u", audioOk ? "on" : "FAILED", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  Serial.println();
-#endif
-  (void)audioOk;
+  RunAudio::start();
   RunAudio::Params quiet;
   quiet.paused = true; // effects only
   RunAudio::set(quiet);
@@ -3217,7 +2707,18 @@ void exit() {
   waitAsync();
   RunAudio::stop();
   s_prefs.end();
-  freeAll();
+  heap_caps_free(s_buf[0]); heap_caps_free(s_buf[1]);
+  s_buf[0] = s_buf[1] = nullptr;
+  s_frame = s_front = nullptr;
+  for (int k = 0; k < 2; k++) { heap_caps_free(s_full[k]); s_full[k] = nullptr; heap_caps_free(s_dmaRows[k]); s_dmaRows[k] = nullptr; }
+  s_fullFront = nullptr;
+  HalfRes::release();
+  heap_caps_free(s_depth); s_depth = nullptr;
+  heap_caps_free(s_map); s_map = nullptr;
+  heap_caps_free(s_clouds); s_clouds = nullptr;
+  heap_caps_free(s_mip1); s_mip1 = nullptr;
+  heap_caps_free(s_mip2); s_mip2 = nullptr;
+  heap_caps_free(s_mem); s_mem = nullptr;
 #ifndef PC_SIM
   // The second core's helper goes too (it's waiting for work, so this is
   // safe), giving its stack back to the other games.
@@ -3235,16 +2736,12 @@ void exit() {
 bool active() { return s_active; }
 bool wantsExit() { return s_exit; }
 bool wantsAudioPower() { return s_active && RunAudio::running(); }
-const uint16_t *frameBuffer() { return nullptr; } // no frame is kept
+const uint16_t *frameBuffer() { return s_front ? s_front : s_frame; }
 
-// Bench: first press, the pilot flies the world on show, remade from a
-// fixed seed and run with a fixed time step (so every build draws the same
-// frames, timed every 60); each press after makes and flies the next world.
+// Bench: first press, the pilot flies the world on show; each press after
+// makes and flies the next world.
 void benchAutopilot() {
-  s_story = false;
-  if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
-  else { s_benchFix = true; buildWorld(s_world, T_DAY); }
-  s_rng = 12345;
+  if (s_auto) { s_story = false; buildWorld((s_world + 1) & 3, T_DAY); }
   s_auto = true;
   newFlight();
   setMode(Mode::Play);
@@ -3314,21 +2811,6 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   float dt = last ? (now - last) / 1000.0f : 0.03f;
   last = now;
   if (dt > 0.1f) dt = 0.1f;
-  if (s_benchFix) {
-    dt = 1 / 30.0f;
-    static uint32_t bUs = 0, bFrames = 0, bAt = 0, bSum = 0;
-    uint32_t us = micros();
-    if (bUs && s_mode == Mode::Play) {
-      bSum += us - bUs;
-      if (++bFrames % 60 == 0) {
-        Serial.printf("Crane+ bench frames %lu-%lu: %.1f ms/frame (%.1f fps)", (unsigned long)(bFrames - 59), (unsigned long)bFrames, bSum / 60000.0f, 60e6f / bSum);
-        Serial.println();
-        bSum = 0;
-      }
-    }
-    bUs = us;
-    (void)bAt;
-  }
   s_t += dt;
   s_modeT += dt;
   if (s_noteT > 0) s_noteT -= dt;
@@ -3345,37 +2827,61 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     InputEvent tap = {Key::Select, true, false};
     key(tap);
   }
+#ifdef PC_SIM
+  if (s_frozen) {
+  } else
+#endif
   if (play || s_mode == Mode::Title || s_mode == Mode::Story || s_mode == Mode::Clear || s_mode == Mode::Ending) {
     s_clock += dt;
     updateFlight(dt, play);
     updateCamera(dt);
+  } else if (s_mode == Mode::Dying && s_landWater) {
+    landStep(dt);
+    if (s_modeT > 2.6f) setMode(Mode::Over);
   } else if (s_mode == Mode::Dying && s_modeT > 1.6f) {
     setMode(Mode::Over);
   }
+  if (s_mode == Mode::Over && s_landWater) landStep(dt);
+  updateWater(dt);
   if (s_auto && s_mode == Mode::Over && s_modeT > 2) { newFlight(); setMode(Mode::Play); }
   render();
 
   frames++;
   if (now - perfAt > 4000) {
     if (perfAt)
-      Serial.printf("Crane+: %.1f fps  terrain %lu  things %lu  present %lu us\n", frames * 1000.0f / (now - perfAt),
-                    (unsigned long)(s_usTerrain / frames), (unsigned long)(s_usThings / frames), (unsigned long)(s_usPresent / frames));
-    if (perfAt) {
-      uint32_t f = frames ? frames : 1;
-      Serial.printf("Crane+ bands/frame us: main compose %lu replay %lu swap %lu send %lu wait %lu | second compose %lu replay %lu swap %lu wait %lu | ops %d\n",
-                    (unsigned long)(s_prof[1][0] / f), (unsigned long)(s_prof[1][1] / f), (unsigned long)(s_prof[1][2] / f), (unsigned long)(s_prof[1][3] / f),
-                    (unsigned long)(s_prof[1][4] / f), (unsigned long)(s_prof[0][0] / f), (unsigned long)(s_prof[0][1] / f), (unsigned long)(s_prof[0][2] / f),
-                    (unsigned long)(s_prof[0][4] / f), s_nOps);
-    }
-    memset((void *)s_prof, 0, sizeof(s_prof));
-    perfAt = now; frames = 0; s_usTerrain = s_usThings = s_usPresent = 0;
+      Serial.printf("Crane++: %.1f fps  terrain %lu  things %lu  upscale %lu  present %lu us\n", frames * 1000.0f / (now - perfAt),
+                    (unsigned long)(s_usTerrain / frames), (unsigned long)(s_usThings / frames), (unsigned long)(s_usUpscale / frames),
+                    (unsigned long)(s_usPresent / frames));
+    perfAt = now; frames = 0; s_usTerrain = s_usThings = s_usPresent = s_usUpscale = 0;
   }
 }
 
 #ifdef PC_SIM
+void debugPosePrint() { printf("POSE %.2f %.2f %.2f %.4f mode %d\n", s_x, s_y, s_alt, s_yaw, (int)s_mode); }
+void debugPose(float x, float y, float alt, float yaw) {
+  s_x = x; s_y = y; s_alt = alt; s_yaw = yaw; s_bank = 0; s_vz = 0;
+  s_cam = {x - cosf(yaw) * CAMB, y - sinf(yaw) * CAMB, alt + CAMU, yaw, 0, FH * CAMH};
+  s_mode = Mode::Play; s_noteT = 0; s_frozen = true;
+}
+// Sim-only knobs: "go" resumes flight, "flap<f>" sets the wing phase,
+// "low" flies the pilot down to the water, "auto0"/"auto1" the pilot off/on.
+void debugCmd(const char *c) {
+  if (!strcmp(c, "go")) s_frozen = false;
+  else if (!strncmp(c, "flap", 4)) s_flap = (float)atof(c + 4);
+  else if (!strcmp(c, "low")) s_simLow = true;
+  else if (!strncmp(c, "auto", 4)) s_auto = c[4] == '1';
+  else if (!strncmp(c, "wind", 4)) s_wind = (float)atof(c + 4);
+  else if (!strncmp(c, "glide", 5)) s_glide = (float)atof(c + 5);
+  else if (!strncmp(c, "bank", 4)) s_bank = (float)atof(c + 4);
+  else if (!strncmp(c, "legs", 4)) s_legs = (float)atof(c + 4);
+  else if (!strncmp(c, "fold", 4)) s_fold = (float)atof(c + 4);
+  else if (!strncmp(c, "neck", 4)) s_neck = (float)atof(c + 4);
+  else if (!strncmp(c, "stand", 5)) s_stand = (float)atof(c + 5);
+  else if (!strncmp(c, "camyaw", 6)) s_cam.yaw += (float)atof(c + 6);
+}
 const uint32_t *debugMap() { return s_map; }
 int debugMode() { return (int)s_mode; }
 void debugBuild(int w, int tod) { s_story = false; buildWorld(w, tod); s_auto = true; newFlight(); setMode(Mode::Play); }
 #endif
 
-} // namespace CranePlus
+} // namespace CranePP
