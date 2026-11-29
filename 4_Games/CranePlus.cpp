@@ -21,6 +21,11 @@
 
 using namespace Raster;
 
+// Hot loops are kept as small functions of their own: inlined into one big
+// one, the processor runs out of registers and spends most of every pixel
+// moving values to and from the stack.
+#define NOINL __attribute__((noinline))
+
 namespace CranePlus {
 
 // ---------------------------------------------------------------------------
@@ -1109,20 +1114,30 @@ static const int KF_WATER = 1;
 // March rays [i0, i1) into knots (the things in the air are hidden by them
 // too, see visibleAt). Fixed point throughout: positions in 1/256 texel,
 // heights in 1/256 unit.
-// The march's depths are the same every frame: per step, the fog, mist
-// and water tints and the depth byte, made once per world (powf and expf
-// per step per frame cost both cores ~3% of a frame).
-struct StepK { uint8_t fa, wa, zb; uint16_t mz; };
+// The march's depths are the same every frame: per step its distance, the
+// map level read, the screen scale and the fog, mist and water tints and
+// depth byte, made once per world (powf and expf per step per frame cost
+// both cores ~3% of a frame).
+struct StepK { float z, dh, hk; uint8_t fa, wa, zb, lvl; uint16_t mz; };
 static const int MAXSTEP = 400;
 static StepK s_stepK[MAXSTEP];
+static int s_nStep = 0, s_lvlAt[4]; // steps; where each map level's steps begin
 static float s_stepFog = -1;
 static void makeStepTable() {
   if (s_stepFog == W->fogDensity) return;
   s_stepFog = W->fogDensity;
   float z = 1.4f, dz = 0.42f;
-  for (int st = 0; st < MAXSTEP && z < ZFAR; st++) {
+  int st = 0;
+  s_lvlAt[0] = 0;
+  s_lvlAt[1] = s_lvlAt[2] = -1;
+  for (; st < MAXSTEP && z < ZFAR; st++) {
     const float zf = z / ZFAR;
     StepK &K = s_stepK[st];
+    K.z = z;
+    K.dh = z * 256 / SCALE;          // world height per screen row, 1/256 units
+    K.hk = SCALE / z / 256;          // screen rows per 1/256 unit of height
+    K.lvl = z > 250 ? 2 : z > 105 ? 1 : 0;
+    if (K.lvl && s_lvlAt[K.lvl] < 0) s_lvlAt[K.lvl] = st;
     K.fa = (uint8_t)(int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
     K.mz = (uint16_t)(int)(256 * powf(zf, 1.25f));
     K.wa = (uint8_t)(40 + (int)(150 * zf));
@@ -1130,112 +1145,140 @@ static void makeStepTable() {
     z += dz;
     dz *= z < 80 ? 1.018f : 1.022f;
   }
+  s_nStep = st;
+  if (s_lvlAt[2] < 0) s_lvlAt[2] = st;
+  if (s_lvlAt[1] < 0) s_lvlAt[1] = s_lvlAt[2];
+  s_lvlAt[3] = st;
 }
 
 static int s_topH = 255; // the highest ground in the world, whole units (from hmax)
 
+// Per frame, for the march: the camera in each map level's fixed point.
+struct MarchFrame { float camH256; int topH; int32_t bx[3], by[3]; };
+static MarchFrame s_mf;
+
+// A visible sample becomes a knot: its colour (bilinear from the four
+// texels, cloud shadow, water tint, ripples, foam and glints, mist, fog),
+// its place and distance.
+static NOINL void shadeKnot(Knot &K, const uint32_t *m, int u, int v, int hf, int wx, int wy, int i, int st, float topF, int32_t ku, int32_t kv) {
+  const TerrainFrame &T = s_tf;
+  const StepK &SK = s_stepK[st];
+  const bool water = hf < (SEA << 8);
+  const int fa = SK.fa, mz = SK.mz, wa = SK.wa;
+  uint32_t u5 = u >> 3, v5 = v >> 3;
+  uint32_t cs = lerpSpread(lerpSpread(spread(m[0]), spread(m[1]), u5), lerpSpread(spread(m[2]), spread(m[3]), u5), v5);
+  int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
+  int cshd = s_mem->cshadow[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
+  if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
+  if (water) {
+    R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
+    int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
+    int rp = rp0 * T.ripAmp >> 4;
+    R += rp >> 5; G += rp >> 4; B += rp >> 5;
+    int dd = (SEA << 8) - hf;
+    if (SK.lvl == 0 && dd < 900) {
+      int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
+      int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
+      if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
+    }
+    if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
+  }
+  int hm = (hf >> 8) - SEA;
+  int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
+  R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
+  R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
+  R = R < 0 ? 0 : R > 31 ? 31 : R;
+  G = G < 0 ? 0 : G > 63 ? 63 : G;
+  B = B < 0 ? 0 : B > 31 ? 31 : B;
+  float y16 = topF * 32;
+  K.y = (int16_t)(y16 < -30000 ? -30000 : y16);
+  K.wt = 0;
+  K.c = (uint16_t)((R << 11) | (G << 5) | B);
+  K.u = (uint16_t)(ku >> 4);
+  K.v = (uint16_t)(kv >> 4);
+  K.z = SK.zb;
+  K.fl = water ? KF_WATER : 0;
+  K.step = (uint16_t)st;
+}
+
+// One depth step of the march for every other ray from A.i0, reading map
+// level L: each sample the rays reach either is hidden, or becomes a knot.
+// Returns how many rays are still open.
+struct StepArgs { int32_t px, py, dpx, dpy; float dh, camOff, hk, camH256; int st, i0; int16_t *ybuf; const float *hcol; };
+template <int L>
+static NOINL int marchStep(const StepArgs &A) {
+  const uint32_t *map = L == 2 ? s_mip2 : L == 1 ? s_mip1 : s_map;
+  const int lm = (N >> L) - 1, lsh = 9 - L;
+  const uint8_t *hmax = s_mem->hmax;
+  int16_t *ybuf = A.ybuf;
+  const float *hcol = A.hcol;
+  int32_t px = A.px, py = A.py;
+  int open = 0;
+  for (int i = A.i0; i < FW; i += 2, px += A.dpx, py += A.dpy) {
+    const int yb = ybuf[i];
+    if (yb <= 0) continue;
+    open++;
+    const int jx = px >> 8, jy = py >> 8;
+    // To show at row yb the ground must stand above the ray there; if even
+    // the highest ground in this block can't, skip the sample.
+    const int need = (int)(A.camH256 - (yb - hcol[i]) * A.dh);
+    const int blk = ((((jy << L) >> 3) & 63) << 6) | (((jx << L) >> 3) & 63);
+    if ((int)hmax[blk] << 8 <= need) {
+      // Above the horizon the ground needed only rises with distance: past
+      // the highest in the world, the ray is done.
+      if (need > s_mf.topH && yb < hcol[i]) ybuf[i] = 0;
+      continue;
+    }
+    const int u = px & 255, v = py & 255;
+    const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
+    uint32_t m[4] = {r0[jx & lm], r0[(jx + 1) & lm], r1[jx & lm], r1[(jx + 1) & lm]};
+    int h00 = ((m[0] >> 8) & 0xff00) | (m[0] >> 24), h10 = ((m[1] >> 8) & 0xff00) | (m[1] >> 24);
+    int h01 = ((m[2] >> 8) & 0xff00) | (m[2] >> 24), h11 = ((m[3] >> 8) & 0xff00) | (m[3] >> 24);
+    int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
+    int hf = ha + (((hb - ha) * v) >> 8);
+    const float topF = hcol[i] + A.camOff - (hf < (SEA << 8) ? (SEA << 8) : hf) * A.hk; // exact, in half-resolution rows
+    int top = (int)topF;
+    if (top >= yb) continue;
+    if (top < 0) top = 0;
+    const int n = s_rayN[i];
+    if (n < MAXK) {
+      shadeKnot(s_ray[i * MAXK + n], m, u, v, hf, jx << L, jy << L, i, A.st, topF, px << L, py << L);
+      s_rayN[i] = (uint8_t)(n + 1);
+    }
+    ybuf[i] = (int16_t)top;
+  }
+  return open;
+}
+
+// March every other ray from i0 into knots (the things in the air are
+// hidden by them too, see visibleAt): all its rays step out together, depth
+// by depth, so neighbouring rays read neighbouring texels. Fixed point:
+// positions in 1/256 texel, heights in 1/256 unit.
 static void marchCols(int i0) {
-  const int i1 = FW, di = 2; // every other ray from i0: the two cores share the screen evenly
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
-  const uint8_t *csh = s_mem->cshadow, *hmax = s_mem->hmax;
-  const float camH256 = c.h * 256;
-  const int topH = s_topH << 8;
   int16_t ybuf[FW];
   float hcol[FW];
-  for (int i = i0; i < i1; i += di) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
+  for (int i = i0; i < FW; i += 2) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
   const float OFF = 65536.0f;
-  float z = 1.4f, dz = 0.42f;
-  int open = 1, step = 0;
-  while (z < ZFAR && open > 0 && step < MAXSTEP) {
-    const float invz = SCALE / z, half = z * TANF;
+  StepArgs A;
+  A.ybuf = ybuf; A.hcol = hcol; A.i0 = i0; A.camH256 = s_mf.camH256;
+  int open = 1;
+  for (int st = 0; st < s_nStep && open > 0; st++) {
+    const StepK &SK = s_stepK[st];
+    const float z = SK.z, invz = SCALE / z, half = z * TANF;
     const float lx0 = c.x + T.fx * z - T.rx * half + OFF, ly0 = c.y + T.fy * z - T.ry * half + OFF;
     const float stx = T.rx * 2 * half / FW, sty = T.ry * 2 * half / FW;
-    const int lvl = z > 250 ? 2 : z > 105 ? 1 : 0;
-    const uint32_t *map = lvl == 2 ? s_mip2 : lvl == 1 ? s_mip1 : s_map;
-    const int lm = (N >> lvl) - 1, lsh = 9 - lvl; // row shift: width = 2^lsh
-    int32_t px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl)), py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
-    const int32_t dpx = (int32_t)(stx * (256 >> lvl)) * di, dpy = (int32_t)(sty * (256 >> lvl)) * di;
-    const StepK &SK = s_stepK[step];
-    const int fa = SK.fa, mz = SK.mz, wa = SK.wa;
-    const uint8_t zb = SK.zb;
-    const float camOff = c.h * invz, hk = invz / 256;
-    const float dhRowF = z * 256 / SCALE; // world height per screen row, 1/256 units
-    open = 0;
-    for (int i = i0; i < i1; i += di, px += dpx, py += dpy) {
-      int yb = ybuf[i];
-      if (yb <= 0) continue;
-      open++;
-      int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
-      // To show at row yb the ground must stand above the ray there; if
-      // even the highest ground in this block can't, skip the sample.
-      {
-        int need = (int)(camH256 - (yb - hcol[i]) * dhRowF);
-        int blk = ((((jy << lvl) >> 3) & 63) << 6) | (((jx << lvl) >> 3) & 63);
-        if ((int)hmax[blk] << 8 <= need) {
-          // Above the horizon the ground needed only rises with distance:
-          // past the highest in the world, the ray is done.
-          if (need > topH && yb < hcol[i]) ybuf[i] = 0;
-          continue;
-        }
-      }
-      const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
-      uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
-      int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
-      int h01 = ((m01 >> 8) & 0xff00) | (m01 >> 24), h11 = ((m11 >> 8) & 0xff00) | (m11 >> 24);
-      int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
-      int hf = ha + (((hb - ha) * v) >> 8);
-      bool water = hf < (SEA << 8);
-      float topF = hcol[i] + camOff - (water ? (SEA << 8) : hf) * hk; // exact, in half-resolution rows
-      int top = (int)topF;
-      if (top >= yb) continue;
-      if (top < 0) top = 0;
-      uint32_t u5 = u >> 3, v5 = v >> 3;
-      uint32_t cs = lerpSpread(lerpSpread(spread(m00), spread(m10), u5), lerpSpread(spread(m01), spread(m11), u5), v5);
-      int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
-      int wx = jx << lvl, wy = jy << lvl; // level-0 texel, for ripples and glints
-      int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
-      if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
-      if (water) {
-        R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
-        int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
-        int rp = rp0 * T.ripAmp >> 4;
-        R += rp >> 5; G += rp >> 4; B += rp >> 5;
-        int dd = (SEA << 8) - hf;
-        if (lvl == 0 && dd < 900) {
-          int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
-          int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
-          if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
-        }
-        if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
-      }
-      int hm = (hf >> 8) - SEA;
-      int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
-      R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
-      R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
-      R = R < 0 ? 0 : R > 31 ? 31 : R;
-      G = G < 0 ? 0 : G > 63 ? 63 : G;
-      B = B < 0 ? 0 : B > 31 ? 31 : B;
-      // The knot.
-      int n = s_rayN[i];
-      if (n < MAXK) {
-        Knot &K = s_ray[i * MAXK + n];
-        float y16 = topF * 32;
-        K.y = (int16_t)(y16 < -30000 ? -30000 : y16);
-        K.wt = 0;
-        K.c = (uint16_t)((R << 11) | (G << 5) | B);
-        K.u = (uint16_t)((px << lvl) >> 4);
-        K.v = (uint16_t)((py << lvl) >> 4);
-        K.z = zb;
-        K.fl = water ? KF_WATER : 0;
-        K.step = (uint16_t)step;
-        s_rayN[i] = (uint8_t)(n + 1);
-      }
-      ybuf[i] = (int16_t)top;
-    }
-    z += dz;
-    dz *= z < 80 ? 1.018f : 1.022f;
-    step++;
+    const int lvl = SK.lvl;
+    A.px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl));
+    A.py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
+    A.dpx = (int32_t)(stx * (256 >> lvl)) * 2;
+    A.dpy = (int32_t)(sty * (256 >> lvl)) * 2;
+    A.camOff = c.h * invz;
+    A.hk = invz / 256;
+    A.dh = SK.dh;
+    A.st = st;
+    open = lvl == 0 ? marchStep<0>(A) : lvl == 1 ? marchStep<1>(A) : marchStep<2>(A);
   }
 }
 
@@ -1317,6 +1360,8 @@ static void drawTerrain() {
     for (int b = 0; b < 64 * 64; b++) m = s_mem->hmax[b] > m ? s_mem->hmax[b] : m;
     s_topH = m;
   }
+  s_mf.camH256 = s_cam.h * 256;
+  s_mf.topH = s_topH << 8;
   parallel(marchJob, FW);
 }
 
@@ -1458,10 +1503,7 @@ static inline int coreNo() {
   return 0;
 #endif
 }
-// The loops below are each their own small function: inlined into one big
-// one, the processor ran out of registers and spent most of every pixel
-// moving values to and from the stack.
-#define NOINL __attribute__((noinline))
+// The loops below are each their own small function (see NOINL).
 
 // Sky rows [r, rEnd) of column X, one value for each pair of rows.
 static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
