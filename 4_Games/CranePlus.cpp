@@ -16,6 +16,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <soc/spi_struct.h>
 #endif
 
 using namespace Raster;
@@ -1396,6 +1397,9 @@ static int s_nextBand = 0;
 static volatile int s_sentBands = 0; // bands wholly out (the last one sent may still be going)
 static volatile uint8_t s_ready[BANDS];
 static Knot s_cbuf[2][MAXK], s_ctmp[2][MAXK * 2]; // a column being made, per core
+static int s_sendNext = 0;                        // the next band to send
+static int s_pumpCore = -1;                       // the core that sends (it checks between columns)
+static bool trySend();
 static int16_t s_colTop[SW];                      // each column's farthest knot (stars show above it)
 
 #ifndef PC_SIM
@@ -1582,6 +1586,7 @@ static void composeBand(uint16_t *buf, int k, bool fl) {
     int n = makeCol(X, C, s_ctmp[cn]);
     s_colTop[X] = n ? C[0].y : 32767;
     composeCol(C, n, X, buf + j * SH);
+    if (cn == s_pumpCore) trySend(); // keep the panel's bus busy
   }
   // Stars, where the sky shows.
   int x0, x1;
@@ -1635,6 +1640,112 @@ static void glyphBand(uint16_t *buf, int k, bool fl, int lx, int ly, unsigned ch
   }
 }
 
+// The shapes that make up most of the picture - lines (the rings are 64
+// each), ellipses and polygons - filled here rather than through Raster:
+// the same pixel-centre rules and blend, without a division per edge per
+// row or the layers of calls. Coordinates are the band's full-resolution
+// panel pixels; B.top is the band's first panel row.
+struct PBand { uint16_t *buf; int top; };
+
+static inline int roundAway(float x) { return x >= 0 ? (int)(x + 0.5f) : -(int)(-x + 0.5f); }
+// Pixel range covered by [a, b) sampling at pixel centres, never less than a
+// pixel for anything at least ~1/3 px wide (as Raster's cover()).
+static inline void coverPx(float a, float b, int &i0, int &i1) {
+  i0 = roundAway(a);
+  i1 = roundAway(b);
+  if (i1 <= i0 && b - a > 0.35f) i1 = i0 + 1;
+}
+static inline void pSpan(const PBand &B, int y, int x0, int x1, uint16_t c, uint8_t a) {
+  if (x0 < 0) x0 = 0;
+  if (x1 > SH) x1 = SH;
+  if (x1 <= x0) return;
+  uint16_t *p = B.buf + (y - B.top) * SH + x0, *e = p + (x1 - x0);
+  if (a == 255) { while (p < e) *p++ = c; return; }
+  const int br = c >> 11, bg = (c >> 5) & 63, bb = c & 31;
+  for (; p < e; p++) {
+    uint16_t d = *p;
+    int ar = d >> 11, ag = (d >> 5) & 63, ab = d & 31;
+    *p = (uint16_t)(((ar + (((br - ar) * a) >> 8)) << 11) | ((ag + (((bg - ag) * a) >> 8)) << 5) | (ab + (((bb - ab) * a) >> 8)));
+  }
+}
+// A convex polygon, hard-edged, up to 16 points.
+static NOINL void pPoly(const PBand &B, const float *xy, int n, uint16_t c, uint8_t a) {
+  float ymin = xy[1], ymax = xy[1];
+  for (int i = 1; i < n; i++) {
+    float y = xy[i * 2 + 1];
+    ymin = y < ymin ? y : ymin;
+    ymax = y > ymax ? y : ymax;
+  }
+  int r0 = (int)ceilf(ymin - 0.5f), r1 = (int)floorf(ymax - 0.5f);
+  if (r0 < B.top) r0 = B.top;
+  if (r1 > B.top + BW - 1) r1 = B.top + BW - 1;
+  if (r0 > r1) return;
+  // Each edge once: its rows, a point and its slope.
+  float ex[16], ey[16], em[16], elo[16], ehi[16];
+  int ne = 0;
+  for (int i = 0; i < n; i++) {
+    int j = i + 1 < n ? i + 1 : 0;
+    float x0 = xy[i * 2], y0 = xy[i * 2 + 1], x1 = xy[j * 2], y1 = xy[j * 2 + 1];
+    if (y0 == y1) continue;
+    float lo = y0 < y1 ? y0 : y1, hi = y0 < y1 ? y1 : y0;
+    if (hi <= r0 + 0.5f || lo > r1 + 0.5f) continue;
+    ex[ne] = x0; ey[ne] = y0; em[ne] = (x1 - x0) / (y1 - y0); elo[ne] = lo; ehi[ne] = hi;
+    ne++;
+  }
+  for (int yi = r0; yi <= r1; yi++) {
+    float yc = yi + 0.5f, xl = 1e9f, xr = -1e9f;
+    for (int e = 0; e < ne; e++) {
+      if (elo[e] <= yc && yc < ehi[e]) {
+        float x = ex[e] + (yc - ey[e]) * em[e];
+        xl = x < xl ? x : xl;
+        xr = x > xr ? x : xr;
+      }
+    }
+    if (xr < xl || xl > 30000 || xr < -30000) continue;
+    if (xl < -1) xl = -1;
+    if (xr > 30000) xr = 30000;
+    int i0, i1;
+    coverPx(xl, xr, i0, i1);
+    pSpan(B, yi, i0, i1, c, a);
+  }
+}
+// A line w wide (half-resolution units, as recorded) between two panel
+// points in half-resolution units: a quad, as Raster::line.
+static void pLine(const PBand &B, float x0, float y0, float x1, float y1, float w, uint16_t c, uint8_t a) {
+  float lo = (y0 < y1 ? y0 : y1) - w, hi = (y0 < y1 ? y1 : y0) + w;
+  if (hi * 2 < B.top || lo * 2 >= B.top + BW) return;
+  float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+  if (len < 0.01f) return;
+  if (w < 1) w = 1;
+  float k = w / len; // twice the half width over the length, at full resolution
+  float nx = -dy * k, ny = dx * k;
+  x0 *= 2; y0 *= 2; x1 *= 2; y1 *= 2;
+  float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
+  pPoly(B, q, 4, c, a);
+}
+// An axis-aligned ellipse, centre and radii in half-resolution panel units.
+static NOINL void pEllipse(const PBand &B, float cx, float cy, float rx, float ry, uint16_t c, uint8_t a) {
+  cx *= 2; cy *= 2; rx *= 2; ry *= 2;
+  if (cy + ry < B.top || cy - ry >= B.top + BW) return;
+  if (rx < 0.3f || ry < 0.3f) {
+    int y = (int)floorf(cy);
+    if (rx >= 0.15f && ry >= 0.15f && y >= B.top && y < B.top + BW) pSpan(B, y, (int)floorf(cx), (int)floorf(cx) + 1, c, a);
+    return;
+  }
+  int r0 = (int)ceilf(cy - ry - 0.5f), r1 = (int)floorf(cy + ry - 0.5f);
+  if (r0 < B.top) r0 = B.top;
+  if (r1 > B.top + BW - 1) r1 = B.top + BW - 1;
+  const float iry = 1 / ry;
+  for (int yi = r0; yi <= r1; yi++) {
+    float dy = (yi + 0.5f - cy) * iry, q = 1 - dy * dy;
+    if (q <= 0) continue;
+    float hw = rx * sqrtf(q);
+    int i0, i1;
+    coverPx(cx - hw, cx + hw, i0, i1);
+    pSpan(B, yi, i0, i1, c, a);
+  }
+}
+
 // The recorded picture, at full resolution with hard edges (at full
 // resolution they are already fine, and smoothing every shape in every
 // band cost about a fifth of the frame).
@@ -1645,6 +1756,7 @@ static void replayBand(uint16_t *buf, int k, bool fl) {
   int x0, x1;
   bandCols(k, fl, x0, x1);
   const float turn = fl ? PI_F / 2 : -PI_F / 2;
+  const PBand B = {buf, k * BW};
   for (int i = 0; i < s_nOps; i++) {
     const Op &o = s_ops[i];
     if (o.x1 < x0 || o.x0 >= x1) continue;
@@ -1653,16 +1765,16 @@ static void replayBand(uint16_t *buf, int k, bool fl) {
     switch (o.kind) {
       case OP_POLY: {
         float q[32];
-        for (int v = 0; v < o.n; v++) toPanel(fl, f[v * 2], f[v * 2 + 1], q[v * 2], q[v * 2 + 1]);
-        Raster::poly(q, o.n, o.c, o.a);
+        for (int v = 0; v < o.n; v++) { toPanel(fl, f[v * 2], f[v * 2 + 1], q[v * 2], q[v * 2 + 1]); q[v * 2] *= 2; q[v * 2 + 1] *= 2; }
+        pPoly(B, q, o.n, o.c, o.a);
         break;
       }
       case OP_LINE:
         toPanel(fl, f[0], f[1], ax, ay);
         toPanel(fl, f[2], f[3], bx, by);
-        Raster::line(ax, ay, bx, by, f[4], o.c, o.a);
+        pLine(B, ax, ay, bx, by, f[4], o.c, o.a);
         break;
-      case OP_ELLIPSE: toPanel(fl, f[0], f[1], ax, ay); Raster::ellipse(ax, ay, f[3], f[2], o.c, o.a); break;
+      case OP_ELLIPSE: toPanel(fl, f[0], f[1], ax, ay); pEllipse(B, ax, ay, f[3], f[2], o.c, o.a); break;
       case OP_ELLROT: toPanel(fl, f[0], f[1], ax, ay); Raster::ellipseRot(ax, ay, f[2], f[3], f[4] + turn, o.c, o.a); break;
       case OP_RECT:
       case OP_RRECT:
@@ -1740,32 +1852,49 @@ static void bandJob(int, int) {
   }
 }
 
+// Sends the next band if it is made and the bus is free (never waits).
+static bool trySend() {
+  if (s_sendNext >= BANDS || !bandReady(s_sendNext)) return false;
+#ifndef PC_SIM
+  if (s_bus && s_sendOpen && GPSPI2.cmd.usr) return false; // the panel's bus (SPI2) still busy
+#endif
+  uint32_t w1 = micros();
+  sendBand(s_sendNext);
+  s_prof[1][3] += micros() - w1;
+  s_sentBands = s_sendNext; // sending it finished the one before
+  s_sendNext++;
+  return true;
+}
+// Sends the next band, waiting for it to be made and for the bus.
+static void sendWait() {
+  uint32_t w0 = micros();
+  while (!bandReady(s_sendNext)) {} // the other core is finishing it
+  uint32_t w1 = micros();
+  s_prof[1][4] += w1 - w0;
+  sendBand(s_sendNext);
+  s_prof[1][3] += micros() - w1;
+  s_sentBands = s_sendNext;
+  s_sendNext++;
+}
+
 static void renderBands(bool both) {
 #ifdef PC_SIM
   both = false;
 #endif
   memset((void *)s_ready, 0, sizeof(s_ready));
   s_sentBands = 0;
+  s_sendNext = 0;
+  s_pumpCore = coreNo();
   __atomic_store_n(&s_nextBand, 0, __ATOMIC_RELEASE);
   if (both) runAsync(bandJob);
-  int sent = 0;
-  auto sendNext = [&]() {
-    uint32_t w0 = micros();
-    while (!bandReady(sent)) {} // the other core is finishing it
-    uint32_t w1 = micros();
-    s_prof[1][4] += w1 - w0;
-    sendBand(sent);
-    s_prof[1][3] += micros() - w1;
-    s_sentBands = sent; // sending it finished the one before
-    sent++;
-  };
-  while (sent < BANDS) {
-    if (bandReady(sent)) { sendNext(); continue; }
+  while (s_sendNext < BANDS) {
+    if (trySend()) continue;
     int k = __atomic_load_n(&s_nextBand, __ATOMIC_ACQUIRE) < BANDS ? takeBand() : BANDS;
-    if (k >= BANDS) { sendNext(); continue; }
-    while (k - SLOTS >= s_sentBands) sendNext(); // free its slot first
+    if (k >= BANDS) { sendWait(); continue; }
+    while (k - SLOTS >= s_sentBands) sendWait(); // free its slot first
     drawTaken(k);
   }
+  s_pumpCore = -1;
   if (both) waitAsync();
 #ifndef PC_SIM
   if (s_sendOpen) { s_bus->pixelsEnd(); s_sendOpen = false; }
