@@ -1181,6 +1181,9 @@ long g_simSamples = 0;
 // (fog, mist, detail, the map level), made once per world, so the land can
 // be drawn in small groups of columns without redoing them per group.
 struct ZStep { float z, dz; int16_t fa, mz, dhRow, detAmt, wa; uint8_t lvl, db; int32_t cliffDh; };
+#ifndef FAR_PAIR_Z
+#define FAR_PAIR_Z 105.0f // beyond this depth pairs of columns share a sample (texels are about a pixel there)
+#endif
 #ifndef FAR_GROW
 #define FAR_GROW 1.03f
 #endif
@@ -1236,6 +1239,10 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
     // highest ground could still show from here on (no further sample can).
     const float doneOff = (c.h - s_hmaxAll) * (c.h >= s_hmaxAll ? SCALE / ZFAR : invz);
     const float hb256 = hk * 256; // rows per world unit at this depth
+    // Far steps: pairs of columns share one sample (see below).
+    const bool pairs = z > FAR_PAIR_Z;
+    int lastI = -2, sHf = 0, sR = 0, sG = 0, sB = 0, sWx = 0, sWy = 0;
+    bool sW = false;
     open = 0;
     for (int i = i0; i < i1; i++, px += dpx, py += dpy) {
       int yb = ybuf[i];
@@ -1252,50 +1259,62 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
 #ifdef PC_SIM
       g_simSamples += i < FW / 2 ? 1 : 65536;
 #endif
-      int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
-      const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
-      uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
-      // Heights in 1/256 units: whole part and fraction (see making a world).
-      int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
-      int h01 = ((m01 >> 8) & 0xff00) | (m01 >> 24), h11 = ((m11 >> 8) & 0xff00) | (m11 >> 24);
-      int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
-      int hf = ha + (((hb - ha) * v) >> 8);
-      uint32_t u5 = u >> 3, v5 = v >> 3;
-      uint32_t cs = lerpSpread(lerpSpread(spread(m00), spread(m10), u5), lerpSpread(spread(m01), spread(m11), u5), v5);
-      int R = (cs >> 11) & 31, G = (cs >> 21) & 63, B = cs & 31;
-      bool water = hf < (SEA << 8);
-      int top = (int)(hcol[i] + camOff - (water ? (SEA << 8) : hf) * hk);
-      if (top >= yb) continue;
-      if (top < 0) top = 0;
-      int wx = jx << lvl, wy = jy << lvl; // level-0 texel, for ripples and glints
-      // Cloud shadows drift over land and water alike.
-      int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
-      if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
-      if (detAmt && !water) {
-        int k = 256 + (((int)detail[((py >> 6) & 63) * 64 + ((px >> 6) & 63)] - 128) * detAmt >> 7);
-        R = R * k >> 8; G = G * k >> 8; B = B * k >> 8;
-      }
-      if (water) {
-        R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
-        int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
-        int rp = rp0 * T.ripAmp >> 4;
-        R += rp >> 5; G += rp >> 4; B += rp >> 5;
-        // Foam on the shallows, breaking in slow waves toward the shore.
-        int dd = (SEA << 8) - hf;
-        if (lvl == 0 && dd < 900) {
-          int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
-          int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
-          if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
+      int hf, R, G, B, top, wx, wy;
+      bool water;
+      if (pairs && (i & 1) && lastI == i - 1) {
+        // Far off (texels under a pixel): this column shares its left
+        // neighbour's sample - height, colour - but finds its own row.
+        hf = sHf; R = sR; G = sG; B = sB; water = sW; wx = sWx; wy = sWy;
+        top = (int)(hcol[i] + camOff - (water ? (SEA << 8) : hf) * hk);
+        if (top >= yb) continue;
+        if (top < 0) top = 0;
+      } else {
+        int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
+        const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
+        uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
+        // Heights in 1/256 units: whole part and fraction (see making a world).
+        int h00 = ((m00 >> 8) & 0xff00) | (m00 >> 24), h10 = ((m10 >> 8) & 0xff00) | (m10 >> 24);
+        int h01 = ((m01 >> 8) & 0xff00) | (m01 >> 24), h11 = ((m11 >> 8) & 0xff00) | (m11 >> 24);
+        int ha = h00 + (((h10 - h00) * u) >> 8), hb = h01 + (((h11 - h01) * u) >> 8);
+        hf = ha + (((hb - ha) * v) >> 8);
+        uint32_t u5 = u >> 3, v5 = v >> 3;
+        uint32_t cs = lerpSpread(lerpSpread(spread(m00), spread(m10), u5), lerpSpread(spread(m01), spread(m11), u5), v5);
+        R = (cs >> 11) & 31; G = (cs >> 21) & 63; B = cs & 31;
+        water = hf < (SEA << 8);
+        top = (int)(hcol[i] + camOff - (water ? (SEA << 8) : hf) * hk);
+        if (top >= yb) continue;
+        if (top < 0) top = 0;
+        wx = jx << lvl; wy = jy << lvl; // level-0 texel, for ripples and glints
+        // Cloud shadows drift over land and water alike.
+        int cshd = csh[(((wy + T.co2) >> 3) & 63) * 64 + (((wx + T.co) >> 3) & 63)];
+        if (cshd) { int k = 256 - (cshd >> 1); R = R * k >> 8; G = G * k >> 8; B = B * k >> 8; }
+        if (detAmt && !water) {
+          int k = 256 + (((int)detail[((py >> 6) & 63) * 64 + ((px >> 6) & 63)] - 128) * detAmt >> 7);
+          R = R * k >> 8; G = G * k >> 8; B = B * k >> 8;
         }
-        if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
+        if (water) {
+          R += ((T.sR - R) * wa) >> 8; G += ((T.sG - G) * wa) >> 8; B += ((T.sB - B) * wa) >> 8;
+          int rp0 = s_ripple[((wy + T.ro) & 63) * 64 + ((wx + T.ro2) & 63)] + s_ripple[((wy - T.ro2 + 17) & 63) * 64 + ((wx - T.ro + 31) & 63)] - 256;
+          int rp = rp0 * T.ripAmp >> 4;
+          R += rp >> 5; G += rp >> 4; B += rp >> 5;
+          // Foam on the shallows, breaking in slow waves toward the shore.
+          int dd = (SEA << 8) - hf;
+          if (lvl == 0 && dd < 900) {
+            int wave = (int)((dd >> 4) - T.foamPh + rp0) & 63;
+            int fo = ((900 - dd) >> 2) * (wave < 20 ? 20 - wave : 0) / 20 + ((900 - dd) >> 4);
+            if (fo > 0) { if (fo > 230) fo = 230; R += ((31 - R) * fo) >> 8; G += ((63 - G) * fo) >> 8; B += ((31 - B) * fo) >> 8; }
+          }
+          if (i > T.glintLo && i < T.glintHi && ((((wx * 7 + wy * 13 + (int)(s_frameNo >> 2)) * 2654435761u) >> 27) == 0)) { R = 31; G = 62; B = 30; }
+        }
+        int hm = (hf >> 8) - SEA;
+        int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
+        R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
+        R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
+        R = R < 0 ? 0 : R > 31 ? 31 : R;
+        G = G < 0 ? 0 : G > 63 ? 63 : G;
+        B = B < 0 ? 0 : B > 31 ? 31 : B;
+        if (pairs) { sHf = hf; sR = R; sG = G; sB = B; sW = water; sWx = wx; sWy = wy; lastI = i; }
       }
-      int hm = (hf >> 8) - SEA;
-      int ma = (T.mistTab[hm < 0 ? 0 : hm > 63 ? 63 : hm] * mz) >> 8;
-      R += ((T.mR - R) * ma) >> 8; G += ((T.mG - G) * ma) >> 8; B += ((T.mB - B) * ma) >> 8;
-      R += ((T.fR - R) * fa) >> 8; G += ((T.fG - G) * fa) >> 8; B += ((T.fB - B) * fa) >> 8;
-      R = R < 0 ? 0 : R > 31 ? 31 : R;
-      G = G < 0 ? 0 : G > 63 ? 63 : G;
-      B = B < 0 ? 0 : B > 31 ? 31 : B;
       uint16_t *p = s_frame + top * FW + i;
       uint8_t *d = s_depth + top * FW + i;
       int n = yb - top;
@@ -3155,7 +3174,7 @@ static void drawWorld() {
   drawFlare();
   static uint32_t lastUs = 0;
   uint32_t nowUs = micros();
-  float dt = lastUs ? clampf((nowUs - lastUs) / 1e6f, 0, 0.1f) : 0.03f;
+  float dt = s_benchDet ? 1 / 30.0f : lastUs ? clampf((nowUs - lastUs) / 1e6f, 0, 0.1f) : 0.03f;
   lastUs = nowUs;
   float rush = s_mode == Mode::Play ? clampf((-s_vz - 10) / 18, 0, 1) * 0.8f + s_boost * 0.7f : 0;
   drawStreaks(rush, dt);
