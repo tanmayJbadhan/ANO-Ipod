@@ -376,7 +376,9 @@ static void stampTree(float cx, float cy, float r, float H, uint8_t k, bool cone
     for (int x = (int)(cx - r) - 1; x <= (int)(cx + r) + 1; x++) {
       float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d2 = dx * dx + dy * dy;
       if (d2 > r * r) continue;
-      float t = cone ? H * (1 - sqrtf(d2) / r) : H * sqrtf(1 - d2 / (r * r));
+      // Cones get a rounded tip, 1 - (d/r)^1.5, not a needle point a texel wide.
+      float q = sqrtf(d2) / r;
+      float t = cone ? H * (1 - q * sqrtf(q)) : H * sqrtf(1 - d2 / (r * r));
       float hv = fminf(base + 1 + t, 255.9f);
       int h = (int)hv;
       if (h > heightAt(x, y)) { setH(x, y, h); s_map[(y & MASK) * N + (x & MASK)] |= (uint32_t)((hv - h) * 255) << 24; s_cls[(y & MASK) * N + (x & MASK)] = C_TREE + k + (d2 > r * r * 0.55f ? 8 : 0); }
@@ -669,6 +671,28 @@ static void makeWorld(int which, int tod) {
     // both, so slopes are smooth instead of stepped.
     s_map[i] = ((uint32_t)((bf - b) * 255) << 24) | ((uint32_t)b << 16);
   }
+  // 1b. Talus: loose ground settles until no slope is steeper than TALUS
+  // units per texel (about 70 degrees). Near-vertical walls - the terraces'
+  // risers, knife-edge ridges - were crossed in a single ray step, and each
+  // screen column then faded across them differently: a comb of vertical
+  // stripes. Settled, every cliff spans several steps and shades smoothly.
+  // Heights here are 1/256 units: whole part in bits 16-23, fraction 24-31.
+  {
+    const int TALUS = 3 * 256;
+    auto h16 = [](uint32_t m) { return (int)(((m >> 8) & 0xff00) | (m >> 24)); };
+    auto put = [](uint32_t &m, int h) { h = h < 0 ? 0 : h > 0xffff ? 0xffff : h; m = (m & 0xffff) | ((uint32_t)(h >> 8) << 16) | ((uint32_t)(h & 255) << 24); };
+    for (int pass = 0; pass < 6; pass++)
+      for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+          uint32_t &a = s_map[y * N + x];
+          uint32_t *nb[2] = {&s_map[y * N + ((x + 1) & MASK)], &s_map[((y + 1) & MASK) * N + x]};
+          for (uint32_t *b : nb) {
+            int ha = h16(a), hb = h16(*b), dd = ha - hb;
+            if (dd > TALUS) { int m = (dd - TALUS) / 2; put(a, ha - m); put(*b, hb + m); }
+            else if (-dd > TALUS) { int m = (-dd - TALUS) / 2; put(a, ha + m); put(*b, hb - m); }
+          }
+        }
+  }
   // 2. Classes: water, sand, ground, path.
   loadingFrame(0.4f);
   for (int y = 0; y < N; y++) {
@@ -706,7 +730,7 @@ static void makeWorld(int which, int tod) {
         int i = y * N + x;
         if (s_cls[i] != C_SAND && !(s_cls[i] == C_GROUND && heightAt(x, y) < SEA + 4)) continue;
         if (lattice(x, y, 9) < 0.55f) continue;
-        stampTree(x + 0.5f, y + 0.5f, 1.4f, 6 + lattice(x, y, 10) * 3, 2, true);
+        stampTree(x + 0.5f, y + 0.5f, 1.9f, 5 + lattice(x, y, 10) * 3, 2, false); // a tall rounded crown
       }
   // A town along the river and the fortress on the highest hill.
   if (W->town) {
@@ -1953,10 +1977,12 @@ static void newFlight() {
       if (top < bestTop) { bestTop = top; bestA = a; }
     }
     s_yaw = bestA;
-    s_alt = SEA + 3.2f;
-    s_takeoff = 1.6f;
-    s_legs = 1;
-    splash(s_x, s_y, 14, 1.0f);
+    if (bestTop <= SEA + 4) { // room to climb that way: from the water
+      s_alt = SEA + 3.2f;
+      s_takeoff = 1.6f;
+      s_legs = 1;
+      splash(s_x, s_y, 14, 1.0f);
+    }
   }
   s_bank = 0; s_vz = 0; s_speed = s_story ? CHAPTERS[s_chapter].speed : 32; s_wind = 1; s_dist = 0;
   s_drain = s_story ? CHAPTERS[s_chapter].drain : 0.05f;
@@ -2258,6 +2284,71 @@ static inline int luma565(uint32_t c) { return ((c >> 11) << 1) + ((c >> 5) & 63
 // sides of the corner when those two agree and differ from the others (a
 // diagonal edge, as in Scale2x). Smooth slopes stay smooth, the edges of
 // hills against the sky become clean diagonal lines rather than steps.
+static void upscaleRows(int y0, int y1);
+
+// --- haze and colour grading ---------------------------------------------------------------
+//
+// One pass over the half-size land before it is enlarged:
+// 1. A grade, per time of day: a gentle S-curve on each channel (deeper
+//    shadows, brighter lights, a little more colour) and the darkest tones
+//    lifted toward the hour's own tint - cool at midday and night, rose at
+//    dawn, amber at dusk. Three small tables, made with the world.
+// 2. Haze by distance: far land fades toward the air's colour, and toward
+//    the sun's colour in the columns near the sun (light scattered in the
+//    air), so ranges stack up in layers of paler blue and gold.
+static uint8_t s_gR[32], s_gG[64], s_gB[32];
+static uint8_t s_hazeA[256];   // haze weight (0..32) by depth byte
+static uint8_t s_sunA[FW];     // how much of the haze is sunlight, per column (0..32)
+
+static void makeGrade() {
+  struct G { float contrast, lift; uint32_t tint; };
+  static const G GR[4] = {{0.22f, 0.05f, 0x2a3a58}, {0.18f, 0.08f, 0x5a3456}, {0.28f, 0.08f, 0x5a3018}, {0.14f, 0.07f, 0x142456}};
+  const G &g = GR[s_tod & 3];
+  float tr, tg, tb;
+  unhex(g.tint, tr, tg, tb);
+  auto curve = [&](float c, float tint) {
+    float s = c * c * (3 - 2 * c);             // S-curve
+    c = lerpf(c, s, g.contrast);
+    float lift = g.lift * (1 - c) * (1 - c);   // only the darks
+    return clampf(c * (1 - lift) + tint / 255 * lift, 0, 1);
+  };
+  for (int i = 0; i < 32; i++) {
+    s_gR[i] = (uint8_t)(curve(i / 31.0f, tr) * 31 + 0.5f);
+    s_gB[i] = (uint8_t)(curve(i / 31.0f, tb) * 31 + 0.5f);
+  }
+  for (int i = 0; i < 64; i++) s_gG[i] = (uint8_t)(curve(i / 63.0f, tg) * 63 + 0.5f);
+  const float far = s_tod == T_NIGHT ? 7 : 11;
+  for (int d = 0; d < 256; d++) {
+    float f = clampf(d / 252.0f, 0, 1);
+    s_hazeA[d] = d >= 254 ? 0 : (uint8_t)(far * f * f + 0.5f);
+  }
+}
+
+static void gradeHaze() {
+  // The sun's columns: a wide soft bump round the sun's place on screen.
+  const bool sunUp = s_tod != T_NIGHT;
+  for (int i = 0; i < FW; i++) {
+    float dx = (i - s_sunX) / 70.0f;
+    s_sunA[i] = sunUp ? (uint8_t)(32 * expf(-dx * dx) * (s_tod == T_DAY ? 0.5f : 1.0f)) : 0;
+  }
+  const uint32_t hz = sp565(rgb(W->haze)), sn = sp565(rgb(mixHex(W->sun, W->haze, 0.3f)));
+  for (int y = 0; y < FH; y++) {
+    uint16_t *row = s_frame + y * FW;
+    const uint8_t *dep = s_depth + y * FW;
+    for (int i = 0; i < FW; i++) {
+      uint32_t c = row[i];
+      c = ((uint32_t)s_gR[c >> 11] << 11) | ((uint32_t)s_gG[(c >> 5) & 63] << 5) | s_gB[c & 31];
+      uint32_t a = s_hazeA[dep[i]];
+      if (a) {
+        uint32_t s = s_sunA[i];
+        uint32_t h = (hz * (32 - s) + sn * s) >> 5 & 0x07E0F81F; // the air's colour here
+        c = unsp((sp565(c) * (32 - a) + h * a) >> 5);
+      }
+      row[i] = (uint16_t)c;
+    }
+  }
+}
+
 static void upscaleRows(int y0, int y1) {
   const int T = 14; // brightness difference that counts as an edge
   for (int y = y0; y < y1; y++) {
@@ -2355,6 +2446,7 @@ static void drawWorld() {
   // frame to the panel while this one finishes this frame.
   if (s_fullFront) runAsync(presentJob);
   drawReflections();
+  gradeHaze();
   uint32_t t1 = micros();
   // Soft things stay in the half-size land: smoke and the heron's shadow.
   drawSmoke();
@@ -2571,6 +2663,7 @@ static void buildWorld(int which, int tod) {
   uint32_t t0 = millis();
   makeWorld(which, tod);
   makeSkyTables();
+  makeGrade();
   s_built = true;
   Serial.printf("Crane++: %s (%s) made in %lu ms\n", W->name, TOD_NAME[tod], (unsigned long)(millis() - t0));
   newFlight();
