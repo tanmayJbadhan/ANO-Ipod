@@ -1954,14 +1954,32 @@ static void drawTaken(int k) {
 }
 
 // On the second core: take bands until none are left.
+static bool s_listDone = true;   // the picture over the land is recorded
+static bool s_bandsEarly = false; // the second core started on this frame's bands already
+static inline bool listDone() { return __atomic_load_n(&s_listDone, __ATOMIC_ACQUIRE); }
+
+// While the picture over the land is still being recorded (the start of a
+// frame), the second core makes the land of the bands it takes and
+// finishes them once the list is done.
 static void bandJob(int, int) {
+  int pend[SLOTS], np = 0, ip = 0;
   for (;;) {
+    if (ip < np && listDone()) { finishStage(pend[ip++]); continue; }
     int k = takeBand();
     if (k >= BANDS) break;
     uint32_t w0 = micros();
-    while (k - SLOTS >= s_sentBands) {} // its slot is still waiting to go out
+    while (k - SLOTS >= s_sentBands) // its slot is still waiting to go out
+      if (ip < np && listDone()) finishStage(pend[ip++]); // (which may be one of these)
     s_prof[0][4] += micros() - w0;
-    drawTaken(k);
+    if (ip == np && listDone()) { drawTaken(k); continue; }
+    composeStage(k);
+    pend[np++] = k;
+  }
+  if (ip < np) {
+    uint32_t w0 = micros();
+    while (!listDone()) { for (volatile int d = 0; d < 50; d++) {} }
+    s_prof[0][4] += micros() - w0;
+    while (ip < np) finishStage(pend[ip++]);
   }
 }
 
@@ -1998,12 +2016,31 @@ static void resetBands() {
   __atomic_store_n(&s_nextBand, 0, __ATOMIC_RELEASE);
 }
 
+// Right after the march: the second core starts on the bands' land while
+// this one records the things in the air and the text. Nothing may use the
+// second core until renderBands.
+static void startBandsEarly() {
+#ifndef PC_SIM
+  if (!s_worker) return;
+  resetBands();
+  __atomic_store_n(&s_listDone, false, __ATOMIC_RELEASE);
+  s_bandsEarly = true;
+  runAsync(bandJob);
+#endif
+}
+
 static void renderBands(bool both) {
 #ifdef PC_SIM
   both = false;
 #endif
-  resetBands();
-  if (both) runAsync(bandJob);
+  if (s_bandsEarly) {
+    s_bandsEarly = false;
+    s_pumpCore = coreNo();
+    __atomic_store_n(&s_listDone, true, __ATOMIC_RELEASE);
+  } else {
+    resetBands();
+    if (both) runAsync(bandJob);
+  }
   while (s_sendNext < BANDS) {
     if (trySend()) continue;
     int k = __atomic_load_n(&s_nextBand, __ATOMIC_ACQUIRE) < BANDS ? takeBand() : BANDS;
@@ -2012,7 +2049,7 @@ static void renderBands(bool both) {
     drawTaken(k);
   }
   s_pumpCore = -1;
-  if (both) waitAsync();
+  waitAsync();
 #ifndef PC_SIM
   if (s_sendOpen) { s_bus->pixelsEnd(); s_sendOpen = false; }
 #endif
@@ -2821,6 +2858,7 @@ static void drawWorld() {
   uint32_t t0 = micros();
   skyPrepare();
   drawTerrain(); // the strips' equations, on both cores
+  startBandsEarly();
   uint32_t t1 = micros();
   drawSmoke();
   for (const Boat &b : s_boat) if (b.on) drawBoat(b);
