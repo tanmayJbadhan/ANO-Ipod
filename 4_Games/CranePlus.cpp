@@ -1432,32 +1432,28 @@ static inline int knotAt(const Knot *C, int n, int y16) {
   return k;
 }
 
-// The reflection water shows at row r: the column's own equation read at
-// the mirror row above the water's top (wt), the row wavering a little -
-// the shore, the mountains, the sky - darkened a touch.
-static inline uint16_t mirrorAt(const Knot *C, int n, int X, int wt, int r) {
-  int mw = 2 * wt - (r * 16 + 8) + s_wob[r] * 4;
-  int kr = knotAt(C, n, mw);
-  uint16_t sc;
-  if (kr < 0) sc = skyAt(X, mw >> 4);
-  else if (kr + 1 >= n || (C[kr].fl & KF_WATER)) sc = C[kr].c;
-  else {
-    int sp = C[kr + 1].y - C[kr].y, w = sp > 0 ? (mw - C[kr].y) * 255 / sp : 0;
-    sc = mix565(C[kr].c, C[kr + 1].c, w < 0 ? 0 : w > 255 ? 255 : w);
-  }
+// The reflection water shows at row r of a column: the column itself at
+// the mirror row above the water's top (wt, 1/16 rows), the row wavering a
+// little - the shore, the mountains, the sky - darkened a touch. A column
+// is made from the top down, so that row is already in col (above the
+// screen it is the sky).
+static inline uint16_t mirrorAt(const uint16_t *col, int X, int wt, int r) {
+  int mr = (2 * wt - (r * 16 + 8) + s_wob[r] * 4) >> 4;
+  if (mr >= r) mr = r - 1;
+  uint16_t sc = mr >= 0 ? col[mr] : skyAt(X, mr);
   return (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
 }
 
 // The land at y16 (row r), in the span of knot k.
-static inline uint16_t landAt(const Knot *C, int k, int n, int y16, int X, int r) {
+static inline uint16_t landAt(const Knot *C, int k, int n, int y16, int X, int r, const uint16_t *col) {
   const Knot &a = C[k];
-  if (k + 1 >= n) return a.fl & KF_WATER ? mix565(a.c, mirrorAt(C, n, X, a.wt, r), s_rowA[r]) : relief(a.c, a.u, a.v, a.z);
+  if (k + 1 >= n) return a.fl & KF_WATER ? mix565(a.c, mirrorAt(col, X, a.wt, r), s_rowA[r]) : relief(a.c, a.u, a.v, a.z);
   const Knot &b = C[k + 1];
   int span = b.y - a.y;
   int t = span > 0 ? (y16 - a.y) * 256 / span : 0;
   t = t < 0 ? 0 : t > 256 ? 256 : t;
   uint16_t c = unspread(lerpSpread(spread(a.c), spread(b.c), t >> 3));
-  if (a.fl & KF_WATER) return mix565(c, mirrorAt(C, n, X, a.wt, r), s_rowA[r]);
+  if (a.fl & KF_WATER) return mix565(c, mirrorAt(col, X, a.wt, r), s_rowA[r]);
   int u = a.u + (((int16_t)(b.u - a.u) * t) >> 8), v = a.v + (((int16_t)(b.v - a.v) * t) >> 8);
   int z = a.z + (((b.z - a.z) * t) >> 8);
   return relief(c, u, v, z);
@@ -1564,34 +1560,19 @@ IRAM_ATTR static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t 
 }
 
 // Water rows [r, rEnd) in knot k's span: its own colour, with the column
-// read at the mirror row above the water's top. The mirror row climbs as
-// the rows go down; a cursor follows it up the knots. The waver is
-// vertical here (the row read moves a little).
-IRAM_ATTR static NOINL void waterRun(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, int t, int dt) {
-  const Knot &a = C[k];
-  const Knot &b = k + 1 < n ? C[k + 1] : a;
-  int m16 = 2 * a.wt - (r * 16 + 8);
-  int kr = knotAt(C, n, m16);
-  for (; r < rEnd; r++, p++, t += dt, m16 -= 16) {
-    int tt = t < 0 ? 0 : t > 65536 ? 65536 : t;
-    int mw = m16 + s_wob[r] * 4;
-    while (kr >= 0 && C[kr].y > mw) kr--;
-    while (kr + 1 < n && C[kr + 1].y <= mw) kr++;
-    uint16_t sc;
-    if (kr < 0) sc = skyAt(X, mw >> 4);
-    else if (kr + 1 >= n || (C[kr].fl & KF_WATER)) sc = C[kr].c;
-    else {
-      int sp = C[kr + 1].y - C[kr].y, w = sp > 0 ? (mw - C[kr].y) * 255 / sp : 0;
-      sc = mix565(C[kr].c, C[kr + 1].c, w < 0 ? 0 : w > 255 ? 255 : w);
-    }
-    uint16_t dark = (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
-    *p = mix565(mix565(a.c, b.c, tt >> 8), dark, s_rowA[r]);
+// above it mirrored (see mirrorAt).
+IRAM_ATTR static NOINL void waterRun(const Knot &a, const Knot &b, int X, int r, int rEnd, uint16_t *p, const uint16_t *col, int t, int dt) {
+  const uint32_t ca = spread(a.c), cb = spread(b.c);
+  for (; r < rEnd; r++, p++, t += dt) {
+    uint32_t w = (uint32_t)(t < 0 ? 0 : t > 65535 ? 65535 : t) >> 11;
+    uint16_t c = unspread(((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F);
+    *p = mix565(c, mirrorAt(col, X, a.wt, r), s_rowA[r]);
   }
 }
 
 // Rows [r, rEnd) of a column inside knot k's span, along p: one division
 // for the span, then everything steps down the rows by additions alone.
-static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p) {
+static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, const uint16_t *col) {
   const Knot &a = C[k];
   const Knot &b = k + 1 < n ? C[k + 1] : a;
   int span = b.y - a.y;
@@ -1602,7 +1583,7 @@ static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd,
     dt = inv >> 6;
     t = (int)(((int64_t)d0 * inv) >> 10);
   }
-  if (a.fl & KF_WATER) { waterRun(C, k, n, X, r, rEnd, p, t, dt); return; }
+  if (a.fl & KF_WATER) { waterRun(a, b, X, r, rEnd, p, col, t, dt); return; }
   // Rows here lie inside the span, so t stays in [0, 1); clamped anyway.
   t = t < 0 ? 0 : t > 65535 ? 65535 : t;
   if (t + (int64_t)dt * (rEnd - r - 1) > 65535) dt = rEnd - r > 1 ? (65535 - t) / (rEnd - r - 1) : 0;
@@ -1621,6 +1602,7 @@ static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd,
 
 // A whole screen column, top to bottom, along p.
 IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
+  uint16_t *const col = p;
   int k = -1, r = 0;
   while (r < SH) {
     int edge = k + 1 < n ? C[k + 1].y : 32767; // where the next knot's span begins
@@ -1628,7 +1610,7 @@ IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p)
     if (rEnd > SH) rEnd = SH;
     if (rEnd > r) {
       if (k < 0) skyRun(p, X, r, rEnd);
-      else fillSpan(C, k, n, X, r, rEnd, p);
+      else fillSpan(C, k, n, X, r, rEnd, p, col);
       p += rEnd - r;
       r = rEnd;
     }
@@ -1641,9 +1623,9 @@ IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p)
     // Above the edge: the pixel just made above it (it differs from the
     // colour inside this row by a row's change at most). Below: the knot
     // that starts here, as its own row would show it.
-    uint16_t up = r > 0 ? p[-1] : k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r);
+    uint16_t up = r > 0 ? p[-1] : k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r, col);
     const Knot &e = C[k2];
-    uint16_t dn = (e.fl & KF_WATER) ? landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r) : relief(e.c, e.u, e.v, e.z);
+    uint16_t dn = (e.fl & KF_WATER) ? landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r, col) : relief(e.c, e.u, e.v, e.z);
     *p++ = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
     r++;
     k = k2;
