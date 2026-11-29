@@ -1650,7 +1650,7 @@ IRAM_ATTR static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p)
     // that starts here, as its own row would show it.
     uint16_t up = r > 0 ? p[-1] : k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r, col);
     const Knot &e = C[k2];
-    uint16_t dn = (e.fl & KF_WATER) ? landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r, col) : relief(e.c, e.u, e.v, e.z);
+    uint16_t dn = (e.fl & KF_WATER) ? mix565(e.c, mirrorAt(col, X, e.wt, r), s_rowA[r]) : relief(e.c, e.u, e.v, e.z);
     *p++ = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
     r++;
     k = k2;
@@ -1758,12 +1758,13 @@ static inline void pSpan(const PBand &B, int y, int x0, int x1, uint16_t c, uint
   if (x1 > SH) x1 = SH;
   if (x1 <= x0) return;
   uint16_t *p = B.buf + (y - B.top) * SH + x0, *e = p + (x1 - x0);
-  if (a == 255) { while (p < e) *p++ = c; return; }
-  const int br = c >> 11, bg = (c >> 5) & 63, bb = c & 31;
+  const uint32_t a6 = ((uint32_t)a + 2) >> 2; // the blend in 1/64 steps: red and blue in one multiply, green in another
+  if (a6 >= 64) { while (p < e) *p++ = c; return; }
+  if (!a6) return;
+  const uint32_t ia = 64 - a6, crb = (c & 0xF81Fu) * a6, cg = (c & 0x07E0u) * a6;
   for (; p < e; p++) {
-    uint16_t d = *p;
-    int ar = d >> 11, ag = (d >> 5) & 63, ab = d & 31;
-    *p = (uint16_t)(((ar + (((br - ar) * a) >> 8)) << 11) | ((ag + (((bg - ag) * a) >> 8)) << 5) | (ab + (((bb - ab) * a) >> 8)));
+    const uint32_t d = *p;
+    *p = (uint16_t)(((((d & 0xF81Fu) * ia + crb) >> 6) & 0xF81Fu) | ((((d & 0x07E0u) * ia + cg) >> 6) & 0x07E0u));
   }
 }
 // A convex polygon, hard-edged, up to 16 points.
@@ -1900,8 +1901,12 @@ IRAM_ATTR static NOINL void replayBand(uint16_t *buf, int k, bool fl) {
       case OP_TEXT: {
         const char *s = s_cpool + o.str;
         int x = (int)f[0] * 2, y = (int)f[1] * 2, px = o.size * 2;
-        if (o.n) for (int c = 0; s[c]; c++) glyphBand(buf, k, fl, x + 2 + c * 6 * px, y + 2, (unsigned char)s[c], px, 0);
-        for (int c = 0; s[c]; c++) glyphBand(buf, k, fl, x + c * 6 * px, y, (unsigned char)s[c], px, o.c);
+        for (int c = 0; s[c]; c++) {
+          const int gx = x + c * 6 * px;
+          if (gx + 5 * px + 2 <= x0 || gx >= x1) continue; // not in this band's columns
+          if (o.n) glyphBand(buf, k, fl, gx + 2, y + 2, (unsigned char)s[c], px, 0);
+          glyphBand(buf, k, fl, gx, y, (unsigned char)s[c], px, o.c);
+        }
         break;
       }
     }
