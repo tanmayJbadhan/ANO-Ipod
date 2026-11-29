@@ -36,7 +36,10 @@ static bool presentFast(Arduino_GFX *panel, bool flipped, const uint16_t *frame)
   if (!s_bus) return false;
   if (!s_dma[0]) {
     for (int k = 0; k < 2; k++) s_dma[k] = (uint16_t *)heap_caps_malloc(DROWS * H * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!s_dma[0] || !s_dma[1]) { heap_caps_free(s_dma[0]); heap_caps_free(s_dma[1]); s_dma[0] = s_dma[1] = nullptr; s_bus = nullptr; return false; }
+    // No room this time: the slow way for this frame. The bus itself stays
+    // known (other games send through it their own way, and it is tried
+    // again next frame).
+    if (!s_dma[0] || !s_dma[1]) { heap_caps_free(s_dma[0]); heap_caps_free(s_dma[1]); s_dma[0] = s_dma[1] = nullptr; return false; }
   }
   Arduino_TFT *tft = static_cast<Arduino_TFT *>(panel);
   tft->startWrite();

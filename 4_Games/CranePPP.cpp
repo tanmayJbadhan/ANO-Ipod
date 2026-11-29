@@ -82,6 +82,7 @@ static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
 static bool s_benchDet = false; // bench: fixed seed and time step, so runs compare
+static uint32_t s_benchN = 0, s_benchAt = 0; // bench: frames flown, and when the timing began
 #ifdef PC_SIM
 static bool s_frozen = false, s_simLow = false; // sim: the pose held still; the pilot sent down to the water
 #endif
@@ -1445,10 +1446,13 @@ static void drawReflections() {
       if (src < 0) src = 0;
       int sx = i + wob[y];
       sx = sx < 0 ? 0 : sx >= FW ? FW - 1 : sx;
-      uint16_t s = s_frame[src * FW + sx];
-      uint16_t dark = (uint16_t)((((s >> 11) * 7 >> 3) << 11) | ((((s >> 5) & 63) * 7 >> 3) << 5) | ((s & 31) * 7 >> 3));
-      uint16_t &p = s_frame[y * FW + i];
-      p = blend(p, dark, rowA[y]);
+      // The mirrored pixel, darkened to 7/8, mixed in by the row's strength:
+      // all three channels at once, spread apart in one word.
+      uint32_t sv = s_frame[src * FW + sx], pv = s_frame[y * FW + i];
+      uint32_t w = rowA[y] >> 3, ws = (w * 7 + 4) >> 3;
+      uint32_t sp = (sv | (sv << 16)) & 0x07E0F81F, pp = (pv | (pv << 16)) & 0x07E0F81F;
+      uint32_t m = ((pp * (32 - w) + sp * ws) >> 5) & 0x07E0F81F;
+      s_frame[y * FW + i] = (uint16_t)(m | (m >> 16));
     }
   }
 }
@@ -1520,7 +1524,7 @@ static void drawRing(const Ring &g) {
   bool pok = false;
   uint32_t core = g.passed ? 0xc8ffd8 : g.gate ? 0xfff8b0 : 0xfff2c8, glow = g.passed ? 0x80ffb0 : g.gate ? 0xffb020 : 0xffc870;
   float glowK = g.gate ? 1.8f + 0.5f * sinf(s_t * 6) : 1; // a gate shimmers
-  for (int k = 0; k <= 32; k++) {
+  for (int k = 0; k <= 32; k += s_softPart ? 2 : 1) { // the soft glow: half as many, longer segments
     float a = k * 2 * PI_F / 32 + s_t * 0.3f;
     float wx = g.x + ux * cosf(a) * RING_R * grow, wy = g.y + uy * cosf(a) * RING_R * grow, wz = g.z + sinf(a) * RING_R * grow;
     float sx = 0, sy = 0, zc = 0;
@@ -2678,8 +2682,8 @@ static inline void stripCols(int r0, int &x0, int &x1) {
 
 // One strip's land: each panel row is a screen column, enlarged from the
 // frame (half columns averaged across, half rows averaged down).
-static void IRAM_ATTR upscaleStrip(uint16_t *out, int r0) {
-  uint16_t col[FH];
+__attribute__((optimize("O3"))) static void IRAM_ATTR upscaleStrip(uint16_t *out, int r0) {
+  uint16_t col[FH + 1];
   for (int r = 0; r < STRIP_H; r++) {
     int py = r0 + r, X = s_flip ? py : SW - 1 - py;
     int sx = X >> 1;
@@ -2687,17 +2691,14 @@ static void IRAM_ATTR upscaleStrip(uint16_t *out, int r0) {
     const uint16_t *src = s_back + sx * FH;
     if ((X & 1) && sx + 1 < FW) { const uint16_t *s2 = src + FH; for (int sy = 0; sy < FH; sy++) col[sy] = (uint16_t)avg565(src[sy], s2[sy]); }
     else for (int sy = 0; sy < FH; sy++) col[sy] = src[sy];
-    uint16_t *o = out + r * SH;
+    col[FH] = col[FH - 1];
+    // Two screen pixels a store: the frame pixel and the one between it and
+    // the next (rows are 4-byte aligned: 280 pixels).
+    uint32_t *o = (uint32_t *)(out + r * SH);
     if (!s_flip) {
-      for (int sy = 0; sy < FH; sy++) {
-        uint32_t a = col[sy], b = col[sy + 1 < FH ? sy + 1 : sy];
-        o[2 * sy] = (uint16_t)a; o[2 * sy + 1] = (uint16_t)avg565(a, b);
-      }
+      for (int sy = 0; sy < FH; sy++) { uint32_t a = col[sy]; o[sy] = a | (avg565(a, col[sy + 1]) << 16); }
     } else {
-      for (int sy = 0; sy < FH; sy++) {
-        uint32_t a = col[sy], b = col[sy + 1 < FH ? sy + 1 : sy];
-        o[SH - 1 - 2 * sy] = (uint16_t)a; o[SH - 2 - 2 * sy] = (uint16_t)avg565(a, b);
-      }
+      for (int sy = 0; sy < FH; sy++) { uint32_t a = col[sy]; o[FH - 1 - sy] = avg565(a, col[sy + 1]) | (a << 16); }
     }
   }
 }
@@ -3135,9 +3136,12 @@ static void drawSoft() {
   }
 }
 
+static uint32_t s_tl[4]; // main core: waiting for the copy, waiting to start the mirroring, the HUD/text, the hand-off (us, summed)
 static void drawWorld() {
+  uint32_t tw = micros();
   while (!__atomic_load_n(&s_copied, __ATOMIC_ACQUIRE)) {} // the last frame, copied for its strips
   uint32_t t0 = micros();
+  s_tl[0] += t0 - tw;
   drawSky();
   uint32_t ta = micros();
   drawTerrain();
@@ -3147,6 +3151,7 @@ static void drawWorld() {
   s_reflDone = false;
   runAsync(reflectGradeJob);
   uint32_t t1 = micros();
+  s_tl[1] += t1 - tb;
   s_usPart[0] += ta - t0; s_usPart[1] += tb - ta;
   // Everything else is recorded, to be drawn at full size over the
   // enlarged land strip by strip (see Strips).
@@ -3227,6 +3232,7 @@ static void render() {
   }
   drawWorld();
   s_cam = saved;
+  uint32_t tx0 = micros();
   char b[48];
   switch (s_mode) {
     case Mode::Title: {
@@ -3339,6 +3345,7 @@ static void render() {
   // go into it, then the screen is made and sent in strips.
   s_record = false;
   uint32_t w0 = micros();
+  s_tl[2] += w0 - tx0;
   gradeLower();
   waitAsync();
   uint32_t w1 = micros();
@@ -3347,6 +3354,7 @@ static void render() {
   s_spin[2] += w1 - w0; s_spin[3] += micros() - w1;
   // Hand this frame to the second core: it enlarges the land and draws the
   // list strip by strip while this core goes on to the next frame.
+  uint32_t th0 = micros();
   waitAsync(); // (the mirroring and grading: done)
   s_rOps = s_ops; s_rF = s_fpool; s_rC = s_cpool; s_rN = s_nOps;
   s_list ^= 1;
@@ -3362,6 +3370,7 @@ static void render() {
   copyAndStrips(0, 0);
 #endif
   s_front = s_frame;
+  s_tl[3] += micros() - th0;
 }
 
 static void buildWorld(int which, int tod) {
@@ -3606,6 +3615,7 @@ void benchAutopilot() {
   s_auto = true;
   // The same flight every time: a fixed seed and (in frame) a fixed step.
   s_benchDet = true;
+  s_benchN = 0;
   s_rng = 0x2545F491u;
   newFlight();
   setMode(Mode::Play);
@@ -3712,6 +3722,13 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   if (s_auto && s_mode == Mode::Over && s_modeT > 2) { newFlight(); setMode(Mode::Play); }
   uint32_t tr0 = micros();
   s_usUpd += tr0 - tf0;
+  // Bench: the same frames of the same flight, timed (frames 30-330, after
+  // the take-off; printed once).
+  if (s_benchDet) {
+    if (s_benchN == 30) s_benchAt = millis();
+    if (s_benchN == 330) Serial.printf("Crane+++ bench frames 30-330: %.2f ms/frame (%.1f fps)\n", (millis() - s_benchAt) / 300.0f, 300000.0f / (millis() - s_benchAt));
+    s_benchN++;
+  }
   render();
   s_usRender += micros() - tr0;
 
@@ -3731,6 +3748,8 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     s_usRender = 0; s_usUpd = 0;
     Serial.printf("Crane+++ parallel us: main half %lu, waiting %lu\n", (unsigned long)(s_parMain / (frames ? frames : 1)), (unsigned long)(s_parWait / (frames ? frames : 1)));
     s_parMain = s_parWait = 0;
+    Serial.printf("Crane+++ main waits/extra us: copy %lu, start mirroring %lu, HUD/text %lu, hand-off %lu\n", (unsigned long)(s_tl[0] / (frames ? frames : 1)), (unsigned long)(s_tl[1] / (frames ? frames : 1)), (unsigned long)(s_tl[2] / (frames ? frames : 1)), (unsigned long)(s_tl[3] / (frames ? frames : 1)));
+    memset(s_tl, 0, sizeof(s_tl));
     Serial.printf("Crane+++ main: sending %lu us, collecting %lu us, waiting for grade %lu us, soft %lu us\n", (unsigned long)(s_spin[0] / (frames ? frames : 1)),
                   (unsigned long)(s_spin[1] / (frames ? frames : 1)), (unsigned long)(s_spin[2] / (frames ? frames : 1)), (unsigned long)(s_spin[3] / (frames ? frames : 1)));
     memset(s_spin, 0, sizeof(s_spin));
