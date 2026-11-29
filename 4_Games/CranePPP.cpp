@@ -77,6 +77,7 @@ static Preferences s_prefs;
 static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
+static bool s_benchDet = false; // bench: fixed seed and time step, so runs compare
 #ifdef PC_SIM
 static bool s_frozen = false, s_simLow = false; // sim: the pose held still; the pilot sent down to the water
 #endif
@@ -1175,7 +1176,7 @@ static void makeZSteps() {
   }
 }
 
-static void drawTerrainCols(int i0, int i1) {
+static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
   const uint8_t *csh = s_mem->cshadow, *strata = s_mem->strata, *detail = s_mem->detail;
@@ -2936,6 +2937,13 @@ static void stripsAll(int, int) {
   s_usPresent += micros() - t0;
 }
 
+static volatile bool s_copied = true; // the frame has been copied for the strips: free to draw over
+static void copyAndStrips(int, int) {
+  memcpy(s_back, s_frame, (size_t)FW * FH * 2);
+  __atomic_store_n(&s_copied, true, __ATOMIC_RELEASE);
+  stripsAll(0, 0);
+}
+
 static void renderStrips() {
 #ifdef PC_SIM
   if (g_opStats) { opStats(); g_opStats = false; }
@@ -3049,6 +3057,7 @@ static void drawSoft() {
 }
 
 static void drawWorld() {
+  while (!__atomic_load_n(&s_copied, __ATOMIC_ACQUIRE)) {} // the last frame, copied for its strips
   uint32_t t0 = micros();
   drawSky();
   uint32_t ta = micros();
@@ -3259,17 +3268,19 @@ static void render() {
   s_spin[2] += w1 - w0; s_spin[3] += micros() - w1;
   // Hand this frame to the second core: it enlarges the land and draws the
   // list strip by strip while this core goes on to the next frame.
-  waitAsync(); // (the last frame's strips: long done by now)
-  memcpy(s_back, s_frame, (size_t)FW * FH * 2);
+  waitAsync(); // (the mirroring and grading: done)
   s_rOps = s_ops; s_rF = s_fpool; s_rC = s_cpool; s_rN = s_nOps;
   s_list ^= 1;
   s_ops = s_opsB[s_list]; s_fpool = s_fpoolB[s_list]; s_cpool = s_cpoolB[s_list];
   s_nOps = s_nF = s_nCh = 0;
+  // The second core copies the frame, says so, and makes the strips; this
+  // core goes on (the next frame's land waits only for the copy).
+  __atomic_store_n(&s_copied, false, __ATOMIC_RELEASE);
 #ifndef PC_SIM
-  if (s_worker) startAsync(stripsAll);
-  else stripsAll(0, 0);
+  if (s_worker) startAsync(copyAndStrips);
+  else copyAndStrips(0, 0);
 #else
-  stripsAll(0, 0);
+  copyAndStrips(0, 0);
 #endif
   s_front = s_frame;
 }
@@ -3444,6 +3455,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   else ensureWorld(s_sel - ns, T_DAY);
   s_t = 0;
   s_auto = false;
+  s_benchDet = false;
   setMode(Mode::Title);
   s_exit = false;
   RunAudio::start();
@@ -3498,6 +3510,9 @@ void benchAutopilot() {
   if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
   else if (s_world != 0 || s_tod != T_DAY) buildWorld(0, T_DAY);
   s_auto = true;
+  // The same flight every time: a fixed seed and (in frame) a fixed step.
+  s_benchDet = true;
+  s_rng = 0x2545F491u;
   newFlight();
   setMode(Mode::Play);
 }
@@ -3566,6 +3581,7 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   float dt = last ? (now - last) / 1000.0f : 0.03f;
   last = now;
   if (dt > 0.1f) dt = 0.1f;
+  if (s_benchDet) dt = 1 / 30.0f;
   s_t += dt;
   s_modeT += dt;
   if (s_noteT > 0) s_noteT -= dt;

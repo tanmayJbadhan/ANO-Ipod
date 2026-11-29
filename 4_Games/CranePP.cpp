@@ -77,6 +77,7 @@ static Preferences s_prefs;
 static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
+static bool s_benchDet = false; // bench: fixed seed and time step, so runs compare
 #ifdef PC_SIM
 static bool s_frozen = false, s_simLow = false; // sim: the pose held still; the pilot sent down to the water
 #endif
@@ -3248,6 +3249,7 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   else ensureWorld(s_sel - ns, T_DAY);
   s_t = 0;
   s_auto = false;
+  s_benchDet = false;
   setMode(Mode::Title);
   s_exit = false;
   RunAudio::start();
@@ -3302,6 +3304,9 @@ void benchAutopilot() {
   if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
   else if (s_world != 0 || s_tod != T_DAY) buildWorld(0, T_DAY);
   s_auto = true;
+  // The same flight every time: a fixed seed and (in frame) a fixed step.
+  s_benchDet = true;
+  s_rng = 0x2545F491u;
   newFlight();
   setMode(Mode::Play);
 }
@@ -3370,6 +3375,7 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   float dt = last ? (now - last) / 1000.0f : 0.03f;
   last = now;
   if (dt > 0.1f) dt = 0.1f;
+  if (s_benchDet) dt = 1 / 30.0f;
   s_t += dt;
   s_modeT += dt;
   if (s_noteT > 0) s_noteT -= dt;
