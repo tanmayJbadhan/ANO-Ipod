@@ -90,6 +90,17 @@ panel bus   : strips of last frame queued by DMA, one window per frame
 | Per-pixel `blend()` calls | sky glow and clouds ~7 ms | inline blend on a "spread" word (RGB565 fields spaced apart: `(c | c << 16) & 0x07E0F81F`, weights in 1/32 to avoid overflow) |
 | Both cores busy at once | the land's bare loop: 54 cycles a step alone, ~140 while the other core makes strips | it's contention for internal memory; overlap still helps, but don't expect 2x |
 
+Ideas checked after reaching ~18-20 fps (none kept):
+- Column pairs from 65 units instead of 80: ~0.1 fps. From 50: visibly blocky.
+- Each ray stopping once nothing on its own path could show (per-ray
+  maximum from the block table): exact, but only 3-15% fewer steps - rays
+  near the horizon must go all the way out anyway.
+- A cached far-land layer refreshed every few frames: beyond 150 units are
+  only 31% of the steps (~3-4 ms a frame), while a climb moves the far land
+  5-10 screen pixels between refreshes - a visible crack where near meets far.
+- What is left is the cost of stepping each column's ray at all; the next
+  real gain needs fewer columns where it shows, or a different renderer.
+
 What did **not** help (measured): a more compact map layout (the march is
 not cache-miss bound: forcing the 64 KB mip was only 10-15% faster), integer
 versions of the skip tests, moving the soft pass to the second core, making
