@@ -546,6 +546,7 @@ static void stampBlock(int x0, int y0, int w, int d, int hgt, bool dome, bool an
 typedef void (*Job)(int a, int b);
 #ifndef PC_SIM
 static TaskHandle_t s_worker = nullptr;
+static volatile uint32_t s_workerBusy = 0; // us the second core spent in jobs (summed)
 static SemaphoreHandle_t s_go = nullptr, s_done = nullptr;
 static Job s_job = nullptr;
 static int s_jobA = 0, s_jobB = 0;
@@ -553,7 +554,9 @@ static bool s_async = false; // a job is running on the second core on its own
 static void workerTask(void *) {
   for (;;) {
     xSemaphoreTake(s_go, portMAX_DELAY);
+    uint32_t j0 = micros();
     s_job(s_jobA, s_jobB);
+    s_workerBusy += micros() - j0;
     xSemaphoreGive(s_done);
   }
 }
@@ -1059,23 +1062,6 @@ static void drawSky() {
     for (int x = 0; x < FW; x++) row[x] = c;
   }
   memset(s_depth, 254, FW * FH); // the sky: farthest, and even (odd marks water)
-  // The glow of the sun along the horizon, strongest beneath it.
-  if (s_tod != T_NIGHT) {
-    uint16_t sc = rgb(mixHex(W->sun, 0xffffff, 0.2f));
-    float strength = s_tod == T_DAY ? 0.5f : 1.0f;
-    float sh = tanf(s_cam.roll);
-    for (int i = 0; i < FW; i++) {
-      float d = wrapAng(s_cam.yaw + atanf((i + 0.5f - FW / 2) / SCALE) - W->sunAz);
-      float g = expf(-d * d * 2.5f) * strength;
-      if (g < 0.03f) continue;
-      int hz = (int)(s_cam.horizon + (i + 0.5f - FW / 2) * sh);
-      for (int y = hz - 60 > 0 ? hz - 60 : 0; y < hz && y < FH; y++) {
-        float w = (1 - (hz - y) / 60.0f);
-        uint16_t &p = s_frame[y * FW + i];
-        p = blend(p, sc, (uint8_t)(150 * g * w * w));
-      }
-    }
-  }
   float shearS = tanf(s_cam.roll);
   // Stars at night: fixed in azimuth and elevation, twinkling.
   if (s_tod == T_NIGHT)
@@ -1119,8 +1105,39 @@ static void drawSky() {
       circle(sx, sy, 6, rgb(mixHex(W->sun, 0xffffff, 0.7f)));
     }
   }
-  // The cloud band: each column's azimuth picks the texture's x, the height
-  // above the tilted horizon its y; lit on top, shaded beneath.
+
+}
+
+
+// The sun's glow along the horizon and the cloud band, drawn after the land
+// and only where the sky still shows (depth 254), blended in integers: most
+// of both lie low, right where the hills come up.
+static inline uint16_t blendSky(uint32_t p, uint32_t c, uint32_t a) { // a: 0..256 (used in 1/32: the spread word has room for x32)
+  a = (a + 4) >> 3;
+  if (a > 32) a = 32;
+  uint32_t pp = (p | (p << 16)) & 0x07E0F81F, cc = (c | (c << 16)) & 0x07E0F81F;
+  uint32_t m = ((pp * (32 - a) + cc * a) >> 5) & 0x07E0F81F;
+  return (uint16_t)(m | (m >> 16));
+}
+static void drawSkyOver() {
+  if (s_tod != T_NIGHT) {
+    uint16_t sc = rgb(mixHex(W->sun, 0xffffff, 0.2f));
+    float strength = s_tod == T_DAY ? 0.5f : 1.0f;
+    float sh = tanf(s_cam.roll);
+    for (int i = 0; i < FW; i++) {
+      float d = wrapAng(s_cam.yaw + atanf((i + 0.5f - FW / 2) / SCALE) - W->sunAz);
+      float g = expf(-d * d * 2.5f) * strength;
+      if (g < 0.03f) continue;
+      int hz = (int)(s_cam.horizon + (i + 0.5f - FW / 2) * sh);
+      const int gk = (int)(150 * g * 256 / 255); // in 1/256
+      for (int y = hz - 60 > 0 ? hz - 60 : 0; y < hz && y < FH; y++) {
+        if (s_depth[y * FW + i] != 254) continue;
+        int w = 60 - (hz - y); // (1 - (hz - y) / 60) in 1/60
+        uint16_t &p = s_frame[y * FW + i];
+        p = blendSky(p, sc, (uint32_t)(gk * w * w / 3600));
+      }
+    }
+  }
   float cr, cg, cb, sr, sg, sb;
   unhex(W->cloud, cr, cg, cb);
   unhex(mixHex(W->skyHorizon, W->shade, 0.35f), sr, sg, sb);
@@ -1130,16 +1147,16 @@ static void drawSky() {
     int cx = ((int)(az / (2 * PI_F) * CW * 3 + 100000 * CW)) % CW;
     float hz = s_cam.horizon + (i + 0.5f - FW / 2) * shear;
     for (int y = (int)fmaxf(0, hz - 70); y < (int)fminf(FH, hz - 2); y++) {
+      if (s_depth[y * FW + i] != 254) continue; // land in front
       int cy = (int)((hz - y) * 0.56f);
       if (cy >= CH) continue;
       int a = s_clouds[cy * CW + cx];
       if (a < 8) continue;
       uint16_t &p = s_frame[y * FW + i];
-      if (s_cloudCol) { p = blend(p, s_cloudCol[cy * CW + cx], (uint8_t)((a * 243) >> 8)); continue; } // shaded once per world
-      int a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + cx] : 0; // more cloud above: the underside
+      if (s_cloudCol) { p = blendSky(p, s_cloudCol[cy * CW + cx], (uint32_t)((a * 243) >> 8)); continue; }
+      int a2 = cy + 2 < CH ? s_clouds[(cy + 2) * CW + cx] : 0;
       float k = clampf(0.62f + (a - a2) / 140.0f, 0.15f, 1);
-      uint16_t col = rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k));
-      p = blend(p, col, (uint8_t)(a * 0.95f));
+      p = blend(p, rgb565(lerpf(sr, cr, k), lerpf(sg, cg, k), lerpf(sb, cb, k)), (uint8_t)(a * 0.95f));
     }
   }
 }
@@ -1355,7 +1372,7 @@ static void IRAM_ATTR drawTerrainCols(int i0, int i1) {
 }
 
 
-static const int TCHUNK = 12;
+static const int TCHUNK = 38;
 static int s_tNext = 0;
 static void terrainChunks(int, int) {
   for (;;) {
@@ -3149,6 +3166,7 @@ static void drawWorld() {
   drawSky();
   uint32_t ta = micros();
   drawTerrain();
+  drawSkyOver();
   uint32_t tb = micros();
   // The second core mirrors the water and grades the land while this one
   // records everything drawn over it (which reads only the depths).
@@ -3756,7 +3774,10 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
     s_usRender = 0; s_usUpd = 0;
     Serial.printf("Crane+++ parallel us: main half %lu, waiting %lu\n", (unsigned long)(s_parMain / (frames ? frames : 1)), (unsigned long)(s_parWait / (frames ? frames : 1)));
     s_parMain = s_parWait = 0;
-    Serial.printf("Crane+++ audio busy %lu us/frame\n", (unsigned long)(RunAudio::takeBusyUs() / (frames ? frames : 1)));
+#ifndef PC_SIM
+    Serial.printf("Crane+++ audio busy %lu us/frame, second core in jobs %lu us/frame\n", (unsigned long)(RunAudio::takeBusyUs() / (frames ? frames : 1)), (unsigned long)(s_workerBusy / (frames ? frames : 1)));
+    s_workerBusy = 0;
+#endif
     Serial.printf("Crane+++ main waits/extra us: copy %lu, start mirroring %lu, HUD/text %lu, hand-off %lu\n", (unsigned long)(s_tl[0] / (frames ? frames : 1)), (unsigned long)(s_tl[1] / (frames ? frames : 1)), (unsigned long)(s_tl[2] / (frames ? frames : 1)), (unsigned long)(s_tl[3] / (frames ? frames : 1)));
     memset(s_tl, 0, sizeof(s_tl));
     Serial.printf("Crane+++ main: sending %lu us, collecting %lu us, waiting for grade %lu us, soft %lu us\n", (unsigned long)(s_spin[0] / (frames ? frames : 1)),
