@@ -1200,8 +1200,18 @@ long g_simSamples = 0;
 // (fog, mist, detail, the map level), made once per world, so the land can
 // be drawn in small groups of columns without redoing them per group.
 struct ZStep { float z, dz; int16_t fa, mz, dhRow, detAmt, wa; uint8_t lvl, db; int32_t cliffDh; };
+// How finely the march steps (see makeZSteps) and where column pairs start.
+#ifndef NEAR_DZ0
+#define NEAR_DZ0 0.5f // (0.42 before: 9% more steps, no visible difference)
+#endif
+#ifndef NEAR_GROW
+#define NEAR_GROW 1.02f
+#endif
+#ifndef FAR_PAIR_Z0
+#define FAR_PAIR_Z0 80.0f // (60 was visibly blocky; 80 is not)
+#endif
 #ifndef FAR_PAIR_Z
-#define FAR_PAIR_Z 105.0f // beyond this depth pairs of columns share a sample (texels are about a pixel there)
+#define FAR_PAIR_Z FAR_PAIR_Z0 // beyond this depth pairs of columns share a sample (texels are about a pixel there)
 #endif
 #ifndef FAR_GROW
 #define FAR_GROW 1.03f
@@ -1209,7 +1219,7 @@ struct ZStep { float z, dz; int16_t fa, mz, dhRow, detAmt, wa; uint8_t lvl, db; 
 static ZStep *s_zs = nullptr; // 420 of them, in PSRAM (read in order; fast memory is short)
 static int s_nzs = 0;
 static void makeZSteps() {
-  float z = 1.4f, dz = 0.42f;
+  float z = 1.4f, dz = NEAR_DZ0;
   s_nzs = 0;
   if (!s_zs) return;
   while (z < ZFAR && s_nzs < 420) {
@@ -1225,7 +1235,7 @@ static void makeZSteps() {
     Z.wa = (int16_t)(40 + (int)(150 * zf));
     Z.db = (uint8_t)(zf * 250) & 0xFE; // even; odd marks water
     z += dz;
-    dz *= z < 80 ? 1.018f : FAR_GROW; // far off, texels are under a pixel: bigger steps
+    dz *= z < 80 ? NEAR_GROW : FAR_GROW; // far off, texels are under a pixel: bigger steps
   }
 }
 

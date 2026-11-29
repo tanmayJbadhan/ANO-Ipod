@@ -59,11 +59,16 @@ panel bus   : strips of last frame queued by DMA, one window per frame
 - **Make per-depth constants once per world**, not per step: the step
   table (fog, mist, map level, row scale) lets the land be cut into column
   groups cheaply.
-- **Scale down only where it is invisible.** Beyond ~105 units (texels under
-  a pixel) pairs of columns share one sample, each finding its own row:
-  ~1 fps, no visible change. From 60 units it was visibly blocky. Taking the
-  nearest texel's colour far off brought back vertical streaks. Far steps can
-  grow 3% instead of 2.2% unseen.
+- **Scale down only where it is invisible.** Beyond 80 units pairs of
+  columns share one sample, each finding its own row (from 60 it was visibly
+  blocky). Steps start at 0.5 units and grow 2% near, 3% far (0.42 / 1.8%
+  before: 9% more steps for no visible difference; 0.55 / 2.2% began to band
+  the near forest). Taking the nearest texel's colour far off brought back
+  vertical streaks. Together these gave ~2 ms a frame: with both cores
+  contending, fewer samples pay back less than you'd expect.
+- **Result** (fixed bench, frames 30-330): Maple Hollow 18.3 fps, River
+  Citadel 20.3, Snow Lake 19.0, White Cliffs 19.1 - from 7.5 for the first
+  full-size version and ~13 for the first strip renderer.
 - **Smooth the generator, not the renderer.** A talus pass (no slope steeper
   than 3 units a texel) removed the comb of vertical stripes on cliffs; a
   rock-wall shading attempt made it worse.
