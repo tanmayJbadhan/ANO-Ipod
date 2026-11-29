@@ -1254,7 +1254,7 @@ IRAM_ATTR static NOINL int marchStep(const StepArgs &A) {
 // hidden by them too, see visibleAt): all its rays step out together, depth
 // by depth, so neighbouring rays read neighbouring texels. Fixed point:
 // positions in 1/256 texel, heights in 1/256 unit.
-static void marchCols(int i0) {
+IRAM_ATTR static void marchCols(int i0) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
   int16_t ybuf[FW];
@@ -1437,10 +1437,11 @@ static inline int knotAt(const Knot *C, int n, int y16) {
 // little - the shore, the mountains, the sky - darkened a touch. A column
 // is made from the top down, so that row is already in col (above the
 // screen it is the sky).
+static NOINL uint16_t skyAbove(int X, int r) { return skyAt(X, r); } // (rare: kept out of the water loop)
 static inline uint16_t mirrorAt(const uint16_t *col, int X, int wt, int r) {
   int mr = (2 * wt - (r * 16 + 8) + s_wob[r] * 4) >> 4;
   if (mr >= r) mr = r - 1;
-  uint16_t sc = mr >= 0 ? col[mr] : skyAt(X, mr);
+  uint16_t sc = mr >= 0 ? col[mr] : skyAbove(X, mr);
   return (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
 }
 
@@ -1562,11 +1563,26 @@ IRAM_ATTR static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t 
 // Water rows [r, rEnd) in knot k's span: its own colour, with the column
 // above it mirrored (see mirrorAt).
 IRAM_ATTR static NOINL void waterRun(const Knot &a, const Knot &b, int X, int r, int rEnd, uint16_t *p, const uint16_t *col, int t, int dt) {
-  const uint32_t ca = spread(a.c), cb = spread(b.c);
+  // All in the spread form: the water's colour fades from a to b; the
+  // mirrored pixel is darkened to 7/8 and laid over it by the row's strength.
+  const uint32_t M = 0x07E0F81F, ca = spread(a.c), cb = spread(b.c);
+  const int m0 = 2 * a.wt - 8;
+  if (r == 0 && r < rEnd) { // nothing above yet: the sky's own sum
+    *p++ = mix565(a.c, mirrorAt(col, X, a.wt, 0), s_rowA[0]);
+    r++;
+    t += dt;
+  }
+  // No calls in here (each call costs the loop most of its registers): a
+  // mirror row above the screen reads the top row, sky as well.
   for (; r < rEnd; r++, p++, t += dt) {
-    uint32_t w = (uint32_t)(t < 0 ? 0 : t > 65535 ? 65535 : t) >> 11;
-    uint16_t c = unspread(((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F);
-    *p = mix565(c, mirrorAt(col, X, a.wt, r), s_rowA[r]);
+    const uint32_t w = (uint32_t)(t < 0 ? 0 : t > 65535 ? 65535 : t) >> 11;
+    const uint32_t c = ((ca * (32 - w) + cb * w) >> 5) & M;
+    int mr = (m0 - r * 16 + s_wob[r] * 4) >> 4;
+    mr = mr >= r ? r - 1 : mr < 0 ? 0 : mr;
+    const uint32_t sc = spread(col[mr]);
+    const uint32_t d = ((sc * 7) >> 3) & M;
+    const uint32_t ra = ((uint32_t)s_rowA[r] + 4) >> 3;
+    *p = unspread(((c * (32 - ra) + d * ra) >> 5) & M);
   }
 }
 
@@ -1644,7 +1660,7 @@ static inline uint16_t *bandPx(uint16_t *buf, int k, bool fl, int X, int y) {
   return buf + j * SH + (fl ? SH - 1 - y : y);
 }
 
-IRAM_ATTR static void composeBand(uint16_t *buf, int k, bool fl) {
+IRAM_ATTR static NOINL void composeBand(uint16_t *buf, int k, bool fl) {
   if (s_loadingBg) {
     uint16_t g[SH];
     for (int r = 0; r < SH; r++) { float y = r * 0.5f; g[r] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f); }
@@ -1690,7 +1706,7 @@ static inline void toPanel(bool fl, float x, float y, float &ox, float &oy) {
 }
 
 // Fills screen pixels [X0, X1) x [Y0, Y1) of band k.
-static void fillScreenRect(uint16_t *buf, int k, bool fl, int X0, int Y0, int X1, int Y1, uint16_t col) {
+IRAM_ATTR static void fillScreenRect(uint16_t *buf, int k, bool fl, int X0, int Y0, int X1, int Y1, uint16_t col) {
   int bx0, bx1;
   bandCols(k, fl, bx0, bx1);
   if (X0 < bx0) X0 = bx0;
@@ -1705,7 +1721,7 @@ static void fillScreenRect(uint16_t *buf, int k, bool fl, int X0, int Y0, int X1
 }
 
 // One glyph at full resolution: each font pixel a px square.
-static void glyphBand(uint16_t *buf, int k, bool fl, int lx, int ly, unsigned char ch, int px, uint16_t col) {
+IRAM_ATTR static void glyphBand(uint16_t *buf, int k, bool fl, int lx, int ly, unsigned char ch, int px, uint16_t col) {
   for (int cx = 0; cx < 5; cx++) {
     uint8_t bits = font[ch * 5 + cx];
     for (int cy = 0; cy < 8; cy++, bits >>= 1)
@@ -1837,7 +1853,7 @@ IRAM_ATTR static NOINL void pEllipse(const PBand &B, float cx, float cy, float r
 // The recorded picture, at full resolution with hard edges (at full
 // resolution they are already fine, and smoothing every shape in every
 // band cost about a fifth of the frame).
-IRAM_ATTR static void replayBand(uint16_t *buf, int k, bool fl) {
+IRAM_ATTR static NOINL void replayBand(uint16_t *buf, int k, bool fl) {
   Raster::target(buf, SH, BW, k * BW);
   Raster::setScale(2);
   Raster::smooth(false);
@@ -1891,7 +1907,7 @@ static void composeStage(int k) {
   composeBand(s_port[k % SLOTS], k, s_gfx->flipped());
   s_prof[cn][0] += micros() - q0;
 }
-static void finishStage(int k) {
+IRAM_ATTR static void finishStage(int k) {
   const int cn = coreNo();
   uint16_t *buf = s_port[k % SLOTS];
   uint32_t q1 = micros();
