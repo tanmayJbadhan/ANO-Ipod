@@ -1412,75 +1412,133 @@ static inline int coreNo() {
   return 0;
 #endif
 }
-// Rows [r, rEnd) of a column inside knot k's span, written every st along
-// p: one division for the span, then the colour (8.8 per channel), the
-// world place and the relief step down the rows by additions alone.
-static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, int st) {
+// The loops below are each their own small function: inlined into one big
+// one, the processor ran out of registers and spent most of every pixel
+// moving values to and from the stack.
+#define NOINL __attribute__((noinline))
+
+// Sky rows [r, rEnd) of column X, one value for each pair of rows.
+static NOINL void skyRun(uint16_t *p, int X, int r, int rEnd) {
+  const int dx = X - s_sunXi;
+  if (dx > -89 && dx < 89) { // the sun's (or moon's) columns: the full sum
+    for (; r < rEnd; r += 2) {
+      uint16_t c = skyAt(X, r);
+      *p++ = c;
+      if (r + 1 < rEnd) *p++ = c;
+    }
+    return;
+  }
+  const int hz = s_skyCol[X].hz, glow = s_skyCol[X].glow;
+  const uint8_t *cl = s_clouds + s_skyCol[X].cx;
+  const uint16_t *tab = s_skyTab;
+  for (; r < rEnd; r += 2) {
+    int up = hz - r, i = SKYOFF - up;
+    uint16_t c = tab[i < 0 ? 0 : i >= SKYN ? SKYN - 1 : i];
+    if (up > 4 && up < 140) { // the cloud band, lit on top, shaded beneath
+      int cy = (up * 9) >> 5;
+      if (cy < CH) {
+        int a = cl[cy * CW];
+        if (a >= 8) {
+          int a2 = cy + 2 < CH ? cl[(cy + 2) * CW] : 0;
+          int k = 158 + (((a - a2) * 117) >> 6);
+          k = k < 38 ? 38 : k > 255 ? 255 : k;
+          c = mix565(c, s_cloudTab[k >> 3], (a * 243) >> 8);
+        }
+      }
+    }
+    if (glow && up >= 0 && up < 120) { int w = 120 - up; c = mix565(c, s_glowC, (glow * w * w) >> 14); }
+    *p++ = c;
+    if (r + 1 < rEnd) *p++ = c;
+  }
+}
+
+// n rows of land between two knots: the colour fades from ca to cb (spread
+// form) as t (16.16) climbs by dt a row; near ground gets the relief, read
+// at the world place uv - u and v (1/16 units, 8.8 fixed, only their low
+// bits matter) packed in one word, stepping by uvS.
+static NOINL void landRun(uint16_t *p, int n, int t, int dt, uint32_t ca, uint32_t cb, uint32_t uv, uint32_t uvS, int amp) {
+  if (!amp) {
+    for (; n > 0; n--, t += dt) {
+      uint32_t w = (uint32_t)t >> 11;
+      *p++ = unspread(((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F);
+    }
+    return;
+  }
+  const int8_t *rel = s_mem->rel;
+  for (; n > 0; n--, t += dt, uv += uvS) {
+    uint32_t w = (uint32_t)t >> 11;
+    uint32_t c = ((ca * (32 - w) + cb * w) >> 5) & 0x07E0F81F;
+    uint32_t ui = uv >> 24, vi = (uv >> 8) & 255;
+    int d = rel[((vi >> 2) << 6) | (ui >> 2)] + (rel[((vi & 63) << 6) | (ui & 63)] >> 1);
+    int kk = 256 + ((d * amp) >> 8);
+    int R = ((int)((c >> 11) & 31) * kk) >> 8, G = ((int)((c >> 21) & 63) * kk) >> 8, B = ((int)(c & 31) * kk) >> 8;
+    *p++ = (uint16_t)(((R > 31 ? 31 : R) << 11) | ((G > 63 ? 63 : G) << 5) | (B > 31 ? 31 : B));
+  }
+}
+
+// Water rows [r, rEnd) in knot k's span: its own colour, with the column
+// read at the mirror row above the water's top. The mirror row climbs as
+// the rows go down; a cursor follows it up the knots. The waver is
+// vertical here (the row read moves a little).
+static NOINL void waterRun(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p, int t, int dt) {
+  const Knot &a = C[k];
+  const Knot &b = k + 1 < n ? C[k + 1] : a;
+  int m16 = 2 * a.wt - (r * 16 + 8);
+  int kr = knotAt(C, n, m16);
+  for (; r < rEnd; r++, p++, t += dt, m16 -= 16) {
+    int tt = t < 0 ? 0 : t > 65536 ? 65536 : t;
+    int mw = m16 + s_wob[r] * 4;
+    while (kr >= 0 && C[kr].y > mw) kr--;
+    while (kr + 1 < n && C[kr + 1].y <= mw) kr++;
+    uint16_t sc;
+    if (kr < 0) sc = skyAt(X, mw >> 4);
+    else if (kr + 1 >= n || (C[kr].fl & KF_WATER)) sc = C[kr].c;
+    else {
+      int sp = C[kr + 1].y - C[kr].y, w = sp > 0 ? (mw - C[kr].y) * 255 / sp : 0;
+      sc = mix565(C[kr].c, C[kr + 1].c, w < 0 ? 0 : w > 255 ? 255 : w);
+    }
+    uint16_t dark = (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
+    *p = mix565(mix565(a.c, b.c, tt >> 8), dark, s_rowA[r]);
+  }
+}
+
+// Rows [r, rEnd) of a column inside knot k's span, along p: one division
+// for the span, then everything steps down the rows by additions alone.
+static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd, uint16_t *p) {
   const Knot &a = C[k];
   const Knot &b = k + 1 < n ? C[k + 1] : a;
   int span = b.y - a.y;
   int d0 = r * 16 + 8 - a.y;
   int t = span <= 0 ? 0 : (d0 < 32768 && d0 > -32768) ? d0 * 65536 / span : (int)((int64_t)d0 * 65536 / span); // 16.16
   int dt = span > 0 ? ((16 << 16) / span) : 0;
-  if (a.fl & KF_WATER) {
-    // The mirror row climbs as the rows go down; a cursor follows it up the
-    // knots. The waver is vertical here (the row read moves a little).
-    int m16 = 2 * a.wt - (r * 16 + 8);
-    int kr = knotAt(C, n, m16);
-    for (; r < rEnd; r++, p += st, t += dt, m16 -= 16) {
-      int tt = t < 0 ? 0 : t > 65536 ? 65536 : t;
-      int mw = m16 + s_wob[r] * 4;
-      while (kr >= 0 && C[kr].y > mw) kr--;
-      while (kr + 1 < n && C[kr + 1].y <= mw) kr++;
-      uint16_t sc;
-      if (kr < 0) sc = skyAt(X, mw >> 4);
-      else if (kr + 1 >= n || (C[kr].fl & KF_WATER)) sc = C[kr].c;
-      else {
-        int sp = C[kr + 1].y - C[kr].y, w = sp > 0 ? (mw - C[kr].y) * 255 / sp : 0;
-        sc = mix565(C[kr].c, C[kr + 1].c, w < 0 ? 0 : w > 255 ? 255 : w);
-      }
-      uint16_t dark = (uint16_t)((((sc >> 11) * 7 >> 3) << 11) | ((((sc >> 5) & 63) * 7 >> 3) << 5) | ((sc & 31) * 7 >> 3));
-      *p = mix565(mix565(a.c, b.c, tt >> 8), dark, s_rowA[r]);
-    }
-    return;
-  }
-  int Ra = (a.c >> 11) << 8, Ga = ((a.c >> 5) & 63) << 8, Ba = (a.c & 31) << 8;
-  int dR = ((b.c >> 11) << 8) - Ra, dG = (((b.c >> 5) & 63) << 8) - Ga, dB = ((b.c & 31) << 8) - Ba;
-  int du = (int16_t)(b.u - a.u), dv = (int16_t)(b.v - a.v);
+  if (a.fl & KF_WATER) { waterRun(C, k, n, X, r, rEnd, p, t, dt); return; }
+  // Rows here lie inside the span, so t stays in [0, 1); clamped anyway.
+  t = t < 0 ? 0 : t > 65535 ? 65535 : t;
+  if (t + (int64_t)dt * (rEnd - r - 1) > 65535) dt = rEnd - r > 1 ? (65535 - t) / (rEnd - r - 1) : 0;
   int zt = (a.z + b.z) >> 1;
   int amp = zt < DETZ ? ((DETZ - zt) << 8) / DETZ : 0; // relief strength for the span, /256
-  const int8_t *rel = s_mem->rel;
-  for (; r < rEnd; r++, p += st, t += dt) {
-    int tt = t < 0 ? 0 : t > 65536 ? 65536 : t, w = tt >> 8;
-    int R = Ra + ((dR * w) >> 8), G = Ga + ((dG * w) >> 8), B = Ba + ((dB * w) >> 8);
-    if (amp) {
-      int u = a.u + ((du * w) >> 8), v = a.v + ((dv * w) >> 8);
-      int d = rel[((v >> 2) & 63) * 64 + ((u >> 2) & 63)] + (rel[(v & 63) * 64 + (u & 63)] >> 1);
-      int kk = 256 + ((d * amp) >> 8);
-      R = (R * kk) >> 8; G = (G * kk) >> 8; B = (B * kk) >> 8;
-    }
-    R >>= 8; G >>= 8; B >>= 8;
-    *p = (uint16_t)(((R > 31 ? 31 : R) << 11) | ((G > 63 ? 63 : G) << 5) | (B > 31 ? 31 : B));
+  uint32_t uv = 0, uvS = 0;
+  if (amp) {
+    int du = (int16_t)(b.u - a.u), dv = (int16_t)(b.v - a.v);
+    uint32_t U = (uint32_t)(a.u * 256 + du * (t >> 8)), V = (uint32_t)(a.v * 256 + dv * (t >> 8));
+    uint32_t uS = (uint32_t)(((int64_t)du * dt) >> 8), vS = (uint32_t)(((int64_t)dv * dt) >> 8);
+    uv = (U << 16) + (V & 0xFFFF);
+    uvS = (uS << 16) + (vS & 0xFFFF);
   }
+  landRun(p, rEnd - r, t, dt, spread(a.c), spread(b.c), uv, uvS, amp);
 }
 
-// A whole screen column, top to bottom, along p (step st).
-static void composeCol(const Knot *C, int n, int X, uint16_t *p, int st) {
+// A whole screen column, top to bottom, along p.
+static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
   int k = -1, r = 0;
   while (r < SH) {
     int edge = k + 1 < n ? C[k + 1].y : 32767; // where the next knot's span begins
     int rEnd = edge >> 4;                       // rows wholly above it
     if (rEnd > SH) rEnd = SH;
     if (rEnd > r) {
-      if (k < 0) {
-        // The sky changes slowly down a column: one value for each pair of rows.
-        for (int rr = r; rr < rEnd; rr += 2) {
-          uint16_t c = skyAt(X, rr);
-          *p = c; p += st;
-          if (rr + 1 < rEnd) { *p = c; p += st; }
-        }
-      }
-      else { fillSpan(C, k, n, X, r, rEnd, p, st); p += st * (rEnd - r); }
+      if (k < 0) skyRun(p, X, r, rEnd);
+      else fillSpan(C, k, n, X, r, rEnd, p);
+      p += rEnd - r;
       r = rEnd;
     }
     if (r >= SH) break;
@@ -1491,8 +1549,7 @@ static void composeCol(const Knot *C, int n, int X, uint16_t *p, int st) {
     int cover = (r + 1) * 16 - edge; // 1/16 rows below the edge
     uint16_t up = k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r);
     uint16_t dn = landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r);
-    *p = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
-    p += st;
+    *p++ = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
     r++;
     k = k2;
   }
@@ -1511,14 +1568,11 @@ static inline uint16_t *bandPx(uint16_t *buf, int k, bool fl, int X, int y) {
 }
 
 static void composeBand(uint16_t *buf, int k, bool fl) {
-  const int st = fl ? -1 : 1;
   if (s_loadingBg) {
     uint16_t g[SH];
     for (int r = 0; r < SH; r++) { float y = r * 0.5f; g[r] = rgb565(12 + y * 0.2f, 14 + y * 0.25f, 34 + y * 0.4f); }
-    for (int j = 0; j < BW; j++) {
-      uint16_t *p = buf + j * SH + (fl ? SH - 1 : 0);
-      for (int r = 0; r < SH; r++, p += st) *p = g[r];
-    }
+    for (int j = 0; j < BW; j++)
+      for (int r = 0; r < SH; r++) buf[j * SH + (fl ? SH - 1 - r : r)] = g[r];
     return;
   }
   const int cn = coreNo();
@@ -1527,7 +1581,7 @@ static void composeBand(uint16_t *buf, int k, bool fl) {
     int X = colOfRow(k * BW + j, fl);
     int n = makeCol(X, C, s_ctmp[cn]);
     s_colTop[X] = n ? C[0].y : 32767;
-    composeCol(C, n, X, buf + j * SH + (fl ? SH - 1 : 0), st);
+    composeCol(C, n, X, buf + j * SH);
   }
   // Stars, where the sky shows.
   int x0, x1;
@@ -1536,9 +1590,15 @@ static void composeBand(uint16_t *buf, int k, bool fl) {
     const Star &sr = s_star[s2];
     if (sr.x < x0 || sr.x >= x1 || sr.y < 0 || sr.y >= SH) continue;
     if (s_colTop[sr.x] <= sr.y * 16 + 8) continue;
-    uint16_t *q = bandPx(buf, k, fl, sr.x, sr.y);
+    uint16_t *q = buf + ((fl ? sr.x : SW - 1 - sr.x) - k * BW) * SH + sr.y;
     *q = mix565(*q, 0xffff, sr.a);
   }
+  // The columns were made top first; turned over, the panel wants them the other way.
+  if (fl)
+    for (int j = 0; j < BW; j++) {
+      uint16_t *a = buf + j * SH, *b = a + SH - 1;
+      while (a < b) { uint16_t t = *a; *a++ = *b; *b-- = t; }
+    }
 }
 
 // The recorded picture is in the game's half-resolution landscape
