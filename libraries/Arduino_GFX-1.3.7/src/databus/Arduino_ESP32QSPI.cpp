@@ -1,4 +1,5 @@
 #include "Arduino_ESP32QSPI.h"
+#include "soc/spi_struct.h"
 
 #if defined(ESP32)
 
@@ -67,7 +68,7 @@ bool Arduino_ESP32QSPI::begin(int32_t speed, int8_t dataMode)
       .clock_speed_hz = _speed,
       .spics_io_num = -1, // avoid use system CS control
       .flags = SPI_DEVICE_HALFDUPLEX,
-      .queue_size = 1,
+      .queue_size = 4, // Jigglypuff: room for strips queued while others go out
   };
   ret = spi_bus_add_device(QSPI_SPI_HOST, &devcfg, &_handle);
   if (ret != ESP_OK)
@@ -382,6 +383,69 @@ void Arduino_ESP32QSPI::pixelsQueue(const uint16_t *data, uint32_t len)
   _pend = _pollOk;
 }
 
+bool Arduino_ESP32QSPI::pixelsIdle()
+{
+  if (!_pend)
+    return true;
+  if (GPSPI2.cmd.usr) // the hardware is still sending (SPI2 is QSPI_SPI_HOST)
+    return false;
+  POLL_END();
+  _pend = false;
+  return true;
+}
+
+bool Arduino_ESP32QSPI::pixelsQueueAsync(const uint16_t *data, uint32_t len)
+{
+  if (_pend)
+  {
+    POLL_END();
+    _pend = false;
+  }
+  if (_inflight >= 4 && !pixelsCollect(true)) // never reuse a record the driver still holds
+    return false;
+  spi_transaction_ext_t &t = _qt[_qn];
+  _qn = (_qn + 1) & 3;
+  memset(&t, 0, sizeof(t));
+  if (_pfirst)
+  {
+    t.base.flags = SPI_TRANS_MODE_QIO;
+    t.base.cmd = 0x32;
+    t.base.addr = 0x003C00;
+    _pfirst = false;
+  }
+  else
+  {
+    t.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+  }
+  t.base.tx_buffer = data;
+  t.base.length = len << 4;
+  esp_err_t ret = spi_device_queue_trans(_handle, (spi_transaction_t *)&t, portMAX_DELAY);
+  if (ret == ESP_OK)
+  {
+    _inflight++;
+    return true;
+  }
+  static int said = 0;
+  if (said < 5)
+  {
+    said++;
+    Serial.printf("QSPI: queue_trans failed: %d (%s)\n", (int)ret, esp_err_to_name(ret));
+  }
+  return false;
+}
+
+int Arduino_ESP32QSPI::pixelsCollect(bool wait)
+{
+  int n = 0;
+  spi_transaction_t *r;
+  while (_inflight > 0 && spi_device_get_trans_result(_handle, &r, wait ? portMAX_DELAY : 0) == ESP_OK)
+  {
+    _inflight--;
+    n++;
+  }
+  return n;
+}
+
 void Arduino_ESP32QSPI::pixelsEnd()
 {
   if (_pend)
@@ -389,6 +453,8 @@ void Arduino_ESP32QSPI::pixelsEnd()
     POLL_END();
     _pend = false;
   }
+  if (_inflight)
+    pixelsCollect(true);
   CS_HIGH();
 }
 

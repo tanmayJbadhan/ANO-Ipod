@@ -55,7 +55,11 @@ static const float NEAR = 1.5f;
 // The chase camera: this far behind the heron and above her, looking
 // this far down the screen to the horizon - a little higher than White
 // Heron's, so the tops of her wings show.
+#ifndef CAM_OLD
 static const float CAMB = 24, CAMU = 10.5f, CAMH = 0.25f;
+#else
+static const float CAMB = 22, CAMU = 8, CAMH = 0.30f;
+#endif
 
 enum class Mode : uint8_t { Title, Story, Play, Paused, Dying, Over, Clear, Ending };
 
@@ -160,6 +164,92 @@ static inline uint16_t rgb565(float r, float g, float b) {
 }
 static void unhex(uint32_t c, float &r, float &g, float &b) { r = (c >> 16) & 255; g = (c >> 8) & 255; b = c & 255; }
 
+// --- the picture over the land: a display list ---------------------------------------------
+//
+// White Heron++ never holds a full-size picture. The land is drawn at half
+// size as in White Heron; everything over it - the heron, rings, lanterns,
+// motes, boats, text - is recorded once a frame in the same half-size
+// coordinates, and replayed at full size with smooth edges into each strip
+// of the screen as the strip is made (see Strips). These shadow Raster's
+// drawing calls, so the drawing code records unchanged. When not recording
+// (a world being made) they draw straight into the half-size frame.
+
+enum : uint8_t { OP_POLY, OP_LINE, OP_ELLIPSE, OP_ELLROT, OP_RECT, OP_RRECT, OP_TEXT };
+struct Op { uint8_t kind, n, a, size; uint16_t c, str; int16_t x0, x1; uint32_t at; }; // x0, x1: full-size screen columns it covers
+static const int MAXOPS = 1500, MAXF = 12000, MAXCH = 1024;
+static Op *s_ops = nullptr;
+static float *s_fpool = nullptr;
+static char *s_cpool = nullptr;
+static int s_nOps = 0, s_nF = 0, s_nCh = 0;
+static bool s_record = false;  // record (true) or draw now (false)
+static uint8_t s_opSmooth = 1; // smooth edges for the shapes recorded next
+
+static void listReset() { s_nOps = s_nF = s_nCh = 0; }
+static void smoothOps(bool on) {
+  s_opSmooth = on;
+  if (!s_record) Raster::smooth(on);
+}
+
+// A new op with nf numbers, covering half-size columns [xlo, xhi].
+static float *addOp(uint8_t kind, int nf, uint16_t c, uint8_t a, float xlo, float xhi) {
+  if (!s_ops || s_nOps >= MAXOPS || s_nF + nf > MAXF) return nullptr;
+  if (xhi < -2 || xlo > FW + 2) return nullptr;
+  Op &o = s_ops[s_nOps++];
+  o.kind = kind; o.n = 0; o.a = a; o.size = s_opSmooth; o.c = c; o.str = 0; o.at = (uint32_t)s_nF;
+  o.x0 = (int16_t)clampf(floorf(xlo * 2) - 3, -1000, 1000);
+  o.x1 = (int16_t)clampf(ceilf(xhi * 2) + 3, -1000, 1000);
+  float *f = s_fpool + s_nF;
+  s_nF += nf;
+  return f;
+}
+static void poly(const float *xy, int n, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::poly(xy, n, c, a); return; }
+  if (n < 3 || n > 16 || !a) return;
+  float lo = xy[0], hi = xy[0];
+  for (int i = 1; i < n; i++) { lo = fminf(lo, xy[i * 2]); hi = fmaxf(hi, xy[i * 2]); }
+  float *f = addOp(OP_POLY, n * 2, c, a, lo, hi);
+  if (!f) return;
+  s_ops[s_nOps - 1].n = (uint8_t)n;
+  memcpy(f, xy, sizeof(float) * n * 2);
+}
+static void line(float x0, float y0, float x1, float y1, float w, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::line(x0, y0, x1, y1, w, c, a); return; }
+  if (!a) return;
+  float *f = addOp(OP_LINE, 5, c, a, fminf(x0, x1) - w, fmaxf(x0, x1) + w);
+  if (!f) return;
+  f[0] = x0; f[1] = y0; f[2] = x1; f[3] = y1; f[4] = w;
+}
+static void ellipse(float cx, float cy, float rx, float ry, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::ellipse(cx, cy, rx, ry, c, a); return; }
+  if (!a) return;
+  float *f = addOp(OP_ELLIPSE, 4, c, a, cx - rx, cx + rx);
+  if (!f) return;
+  f[0] = cx; f[1] = cy; f[2] = rx; f[3] = ry;
+}
+static void circle(float cx, float cy, float r, uint16_t c, uint8_t a = 255) { ellipse(cx, cy, r, r, c, a); }
+static void ellipseRot(float cx, float cy, float rx, float ry, float ang, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::ellipseRot(cx, cy, rx, ry, ang, c, a); return; }
+  if (!a) return;
+  float m = fmaxf(rx, ry);
+  float *f = addOp(OP_ELLROT, 5, c, a, cx - m, cx + m);
+  if (!f) return;
+  f[0] = cx; f[1] = cy; f[2] = rx; f[3] = ry; f[4] = ang;
+}
+static void rect(float x, float y, float w, float h, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::rect(x, y, w, h, c, a); return; }
+  if (!a || w <= 0 || h <= 0) return;
+  float *f = addOp(OP_RECT, 4, c, a, x, x + w);
+  if (!f) return;
+  f[0] = x; f[1] = y; f[2] = w; f[3] = h;
+}
+static void roundRect(float x, float y, float w, float h, float r, uint16_t c, uint8_t a = 255) {
+  if (!s_record) { Raster::roundRect(x, y, w, h, r, c, a); return; }
+  if (!a || w <= 0 || h <= 0) return;
+  float *f = addOp(OP_RRECT, 5, c, a, x, x + w);
+  if (!f) return;
+  f[0] = x; f[1] = y; f[2] = w; f[3] = h; f[4] = r;
+}
+
 // --- text ---------------------------------------------------------------------------
 
 // Text goes wherever the picture is being drawn: the half-size frame while
@@ -183,7 +273,21 @@ static void glyph(int lx, int ly, unsigned char ch, int size, uint16_t col) {
   }
 }
 static int textW(const char *s, int size) { return (int)strlen(s) * 6 * size; }
+// Recorded, text keeps its string; each strip draws the glyph rows in it.
 static void txt(int x, int y, const char *s, int size, uint16_t col, bool shadow = true) {
+  if (s_record) {
+    int len = (int)strlen(s);
+    if (!s_cpool || s_nCh + len + 1 > MAXCH) return;
+    float *f = addOp(OP_TEXT, 3, col, 255, (float)x, (float)(x + len * 6 * size + 1));
+    if (!f) return;
+    Op &o = s_ops[s_nOps - 1];
+    o.n = shadow ? 1 : 0;
+    o.str = (uint16_t)s_nCh;
+    f[0] = (float)x; f[1] = (float)y; f[2] = (float)size;
+    memcpy(s_cpool + s_nCh, s, len + 1);
+    s_nCh += len + 1;
+    return;
+  }
   if (shadow)
     for (int k = 0; s[k]; k++) glyph(x + 1 + k * 6 * size, y + 1, (unsigned char)s[k], size, 0);
   for (int k = 0; s[k]; k++) glyph(x + k * 6 * size, y, (unsigned char)s[k], size, col);
@@ -443,15 +547,19 @@ static void runAsync(Job j) {
 #endif
   j(0, 0);
 }
+static uint32_t s_parMain = 0, s_parWait = 0; // parallel(): this core's half, then waiting for the other
 static void parallel(Job j, int n) {
   waitAsync();
 #ifndef PC_SIM
   if (s_worker) {
     s_job = j;
     s_jobA = 0; s_jobB = n / 2;
+    uint32_t a0 = micros();
     xSemaphoreGive(s_go);
     j(n / 2, n);
+    uint32_t a1 = micros();
     xSemaphoreTake(s_done, portMAX_DELAY);
+    s_parMain += a1 - a0; s_parWait += micros() - a1;
     return;
   }
 #endif
@@ -677,6 +785,7 @@ static void makeWorld(int which, int tod) {
   // screen column then faded across them differently: a comb of vertical
   // stripes. Settled, every cliff spans several steps and shades smoothly.
   // Heights here are 1/256 units: whole part in bits 16-23, fraction 24-31.
+#ifndef NO_TALUS
   {
     const int TALUS = 3 * 256;
     auto h16 = [](uint32_t m) { return (int)(((m >> 8) & 0xff00) | (m >> 24)); };
@@ -693,6 +802,7 @@ static void makeWorld(int which, int tod) {
           }
         }
   }
+#endif
   // 2. Classes: water, sand, ground, path.
   loadingFrame(0.4f);
   for (int y = 0; y < N; y++) {
@@ -1011,6 +1121,9 @@ static inline uint32_t lerpSpread(uint32_t a, uint32_t b, uint32_t w) { return (
 
 // Ray-cast screen columns [i0, i1). Fixed point throughout: positions in
 // 1/256 texel, heights in 1/256 unit, colours blended spread.
+#ifdef PC_SIM
+long g_simSamples = 0;
+#endif
 static void drawTerrainCols(int i0, int i1) {
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
@@ -1046,6 +1159,9 @@ static void drawTerrainCols(int i0, int i1) {
       int yb = ybuf[i];
       if (yb <= 0) continue;
       open++;
+#ifdef PC_SIM
+      g_simSamples += i < FW / 2 ? 1 : 65536;
+#endif
       int jx = px >> 8, jy = py >> 8, u = px & 255, v = py & 255;
       const uint32_t *r0 = map + ((jy & lm) << lsh), *r1 = map + (((jy + 1) & lm) << lsh);
       uint32_t m00 = r0[jx & lm], m10 = r0[(jx + 1) & lm], m01 = r1[jx & lm], m11 = r1[(jx + 1) & lm];
@@ -1231,6 +1347,9 @@ static const float RING_R = 10;
 // A ring of wind: 32 segments round a circle standing across the way, a
 // soft glow and a bright core, each segment hidden where land is nearer.
 // Passed, it widens and fades.
+// Rings and lanterns are drawn in two parts: the soft glow into the
+// half-size land (s_softPart), the bright core over it at full size.
+static bool s_softPart = false;
 static void drawRing(const Ring &g) {
   float dx = g.x - s_cam.x, dy = g.y - s_cam.y;
   if (dx * dx + dy * dy > ZFAR * ZFAR) return;
@@ -1249,8 +1368,8 @@ static void drawRing(const Ring &g) {
     if (ok && pok && visibleAt((sx + px) / 2, (sy + py) / 2, (zc + pz) / 2)) {
       float w = clampf(1.3f * SCALE / zc, 0.7f, 3.5f);
       float f = 1 - hazeOf(zc) * 0.85f;
-      line(px, py, sx, sy, w * 2.4f * (g.gate ? 1.6f : 1), rgb(glow), (uint8_t)fminf(255, 70 * f * fade * glowK));
-      line(px, py, sx, sy, w * 0.8f, rgb(core), (uint8_t)(230 * f * fade));
+      if (s_softPart) line(px, py, sx, sy, w * 2.4f * (g.gate ? 1.6f : 1), rgb(glow), (uint8_t)fminf(255, 70 * f * fade * glowK));
+      else line(px, py, sx, sy, w * 0.8f, rgb(core), (uint8_t)(230 * f * fade));
     }
     px = sx; py = sy; pz = zc; pok = ok;
   }
@@ -1311,9 +1430,12 @@ static void drawLantern(const Lantern &l) {
   if (s_tod == T_NIGHT) fog = 1 - 0.4f * hazeOf(zc);
   // A soft glow in three falling steps; it reaches further as the light goes.
   float reach = gk > 1 ? 1.25f : 1;
-  circle(sx, sy, fminf(r * 4.4f * reach, 30), rgb(0xff9030), (uint8_t)fminf(255, 12 * fog * flick * gk));
-  circle(sx, sy, fminf(r * 3.0f * reach, 20), rgb(0xffa040), (uint8_t)fminf(255, 22 * fog * flick * gk));
-  circle(sx, sy, r * 1.9f, rgb(0xffc060), (uint8_t)fminf(255, 50 * fog * flick * gk));
+  if (s_softPart) {
+    circle(sx, sy, fminf(r * 4.4f * reach, 30), rgb(0xff9030), (uint8_t)fminf(255, 12 * fog * flick * gk));
+    circle(sx, sy, fminf(r * 3.0f * reach, 20), rgb(0xffa040), (uint8_t)fminf(255, 22 * fog * flick * gk));
+    circle(sx, sy, r * 1.9f, rgb(0xffc060), (uint8_t)fminf(255, 50 * fog * flick * gk));
+    return;
+  }
   if (r < 1.6f) { circle(sx, sy, 1.2f, rgb(0xffd080), (uint8_t)(255 * fog)); return; }
   ellipse(sx, sy, r * 0.82f, r, rgb(0xf07a28), (uint8_t)(255 * fog));
   ellipse(sx, sy + r * 0.1f, r * 0.5f, r * 0.72f, rgb(0xffc860), (uint8_t)(230 * fog * flick));
@@ -1600,9 +1722,10 @@ static void drawSunGlow() {
   if (s_sunX >= 0 && s_sunX < FW && s_sunY >= 0 && s_sunY < FH && s_depth[iy * FW + ix] < 254) return; // behind the land
   float k = s_tod == T_DAY ? 0.6f : 1.0f;
   uint16_t c = rgb(mixHex(W->sun, 0xffffff, 0.35f));
-  circle(s_sunX, s_sunY, 64, c, (uint8_t)(12 * k));
-  circle(s_sunX, s_sunY, 36, c, (uint8_t)(18 * k));
-  circle(s_sunX, s_sunY, 18, c, (uint8_t)(26 * k));
+  // Soft anyway: drawn into the half-size land, four times fewer pixels.
+  if (s_tod == T_DAY) return;
+  Raster::circle(s_sunX, s_sunY, 44, c, (uint8_t)(16 * k));
+  Raster::circle(s_sunX, s_sunY, 20, c, (uint8_t)(26 * k));
 }
 
 static void drawFlare() {
@@ -1747,6 +1870,7 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
   enum : uint8_t { K_LEAD, K_COV, K_SEC, K_PRI, K_BACK, K_BELLY, K_NECK, K_NECKS, K_CROWN, K_BILL, K_TAIL, K_N };
   static const uint32_t TOPC[K_N] = {0xe2e6ec, 0xa6afbd, 0x5c6576, 0x3a404c, 0x96a0ae, 0xe4e6e8, 0xf2f2f0, 0xd4d7dc, 0x15171c, 0xe8b030, 0x8a94a2};
   static const uint32_t BOTC[K_N] = {0xe8ecf0, 0xc8ced8, 0x8b94a3, 0x3c414c, 0xb4bcc6, 0xe4e6e8, 0xf2f2f0, 0xd4d7dc, 0x15171c, 0xe8b030, 0xa8b0bc};
+  smoothOps(!mirror);
   // Legs first: they trail behind and below everything else.
   uint16_t leg = rgb(0x8a6c3c);
   for (int k = 0; k < 2; k++) {
@@ -1759,17 +1883,20 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
     for (int t = -1; t <= 1; t++)
       line(sx[f], sy[f], sx[f] + dx * 0.12f + t * dy * 0.06f, sy[f] + dy * 0.12f - t * dx * 0.06f, w * 0.7f, leg, alpha);
   }
-  struct T { uint8_t a, b, c, k; float d; };
+  // Triangles, and quads where a band of the wing is one flat strip (one
+  // shape to fill instead of two: the full-size replay costs by the row).
+  struct T { uint8_t a, b, c, q, k; float d; };
   static T tri[160];
   int nt = 0;
-  auto tr = [&](int a, int b2, int c, uint8_t k) { tri[nt++] = {(uint8_t)a, (uint8_t)b2, (uint8_t)c, k, 0}; };
+  auto tr = [&](int a, int b2, int c, uint8_t k) { tri[nt++] = {(uint8_t)a, (uint8_t)b2, (uint8_t)c, 255, k, 0}; };
+  auto qd = [&](int a, int b2, int c, int d, uint8_t k) { tri[nt++] = {(uint8_t)a, (uint8_t)b2, (uint8_t)c, (uint8_t)d, k, 0}; };
   for (int w = 0; w < 2; w++) {
-    tr(Sh[w], El[w], L2[w], K_LEAD); tr(Sh[w], L2[w], L1[w], K_LEAD);   // inner wing: leading edge,
-    tr(L1[w], L2[w], M2[w], K_COV); tr(L1[w], M2[w], M1[w], K_COV);     // coverts,
-    tr(M1[w], M2[w], Q2[w], K_SEC); tr(M1[w], Q2[w], Q1[w], K_SEC);     // secondaries
-    tr(El[w], Wr[w], L3[w], K_LEAD); tr(El[w], L3[w], L2[w], K_LEAD);   // outer wing likewise
-    tr(L2[w], L3[w], M3[w], K_COV); tr(L2[w], M3[w], M2[w], K_COV);
-    tr(M2[w], M3[w], Q3[w], K_SEC); tr(M2[w], Q3[w], Q2[w], K_SEC);
+    qd(Sh[w], El[w], L2[w], L1[w], K_LEAD);   // inner wing: leading edge,
+    qd(L1[w], L2[w], M2[w], M1[w], K_COV);    // coverts,
+    qd(M1[w], M2[w], Q2[w], Q1[w], K_SEC);    // secondaries
+    qd(El[w], Wr[w], L3[w], L2[w], K_LEAD);   // outer wing likewise
+    qd(L2[w], L3[w], M3[w], M2[w], K_COV);
+    qd(M2[w], M3[w], Q3[w], Q2[w], K_SEC);
     for (int g = 0; g < 2; g++)
       for (int k = 0; k < NSEC; k++) tr(Sb[w][g][k], Sb[w][g][k + 1], St[w][g][k], K_SEC);
     for (int k = 0; k < 6; k++) tr(Pb[w][k], Pn[w][k], Pt[w][k], K_PRI);
@@ -1782,7 +1909,8 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
   tr(Hd, HT, HL, K_NECK); tr(Hd, HT, HR, K_NECK);
   tr(HT, HL, PL, K_CROWN); tr(HT, HR, PL, K_CROWN);                    // the stripe running into the plume
   tr(HL, BT, BU, K_BILL); tr(HR, BT, BU, K_BILL); tr(HL, BT, Hd, K_BILL); tr(HR, BT, Hd, K_BILL);
-  for (int i = 0; i < nt; i++) tri[i].d = sz[tri[i].a] + sz[tri[i].b] + sz[tri[i].c];
+  for (int i = 0; i < nt; i++)
+    tri[i].d = tri[i].q != 255 ? (sz[tri[i].a] + sz[tri[i].b] + sz[tri[i].c] + sz[tri[i].q]) * 0.75f : sz[tri[i].a] + sz[tri[i].b] + sz[tri[i].c];
   for (int i = 1; i < nt; i++) // far to near
     for (int j = i; j > 0 && tri[j].d > tri[j - 1].d; j--) { T k = tri[j]; tri[j] = tri[j - 1]; tri[j - 1] = k; }
   // Shade each triangle once.
@@ -1803,19 +1931,32 @@ static void drawHeron(float cx, float cy, float cz, float yaw, float bank, float
     if (mirror) c = blend(c, rgb(W->haze), 70);
     col[i] = c;
   }
-  for (int pass = mirror ? 1 : 0; pass < 2; pass++) {
-    Raster::smooth(pass == 1 && !mirror);
-    for (int i = 0; i < nt; i++) {
-      const T &t = tri[i];
-      float p[6] = {sx[t.a], sy[t.a], sx[t.b], sy[t.b], sx[t.c], sy[t.c]};
-      poly(p, 3, col[i], alpha);
+  // One pass with smooth edges; each triangle grown by a fraction of a
+  // pixel from its middle so neighbours overlap and no seams show. (The
+  // reflection is soft already: hard edges.)
+  smoothOps(!mirror);
+  for (int i = 0; i < nt; i++) {
+    const T &t = tri[i];
+    const int nv4 = t.q != 255 ? 4 : 3;
+    float p[8] = {sx[t.a], sy[t.a], sx[t.b], sy[t.b], sx[t.c], sy[t.c], 0, 0};
+    if (nv4 == 4) { p[6] = sx[t.q]; p[7] = sy[t.q]; }
+    if (!mirror) {
+      float mx = 0, my = 0;
+      for (int v = 0; v < nv4; v++) { mx += p[v * 2]; my += p[v * 2 + 1]; }
+      mx /= nv4; my /= nv4;
+      for (int v = 0; v < nv4; v++) {
+        float dx = p[v * 2] - mx, dy = p[v * 2 + 1] - my, d = sqrtf(dx * dx + dy * dy);
+        if (d > 1e-3f) { float g = 0.3f / d; p[v * 2] += dx * g; p[v * 2 + 1] += dy * g; }
+      }
     }
+    poly(p, nv4, col[i], alpha);
   }
-  Raster::smooth(true);
+  smoothOps(true);
   if (!mirror) {
-    // The plume.
+    // The plume (smooth); after her, things go back to hard edges.
     line(sx[HT], sy[HT], sx[PL], sy[PL], 0.35f, rgb(0x15171c), 200);
   }
+  smoothOps(false);
 }
 
 // --- the heron and the water -------------------------------------------------------------
@@ -1882,8 +2023,8 @@ static void drawRipples() {
       float ang = k * 2 * PI_F / SEG, x, y, z;
       if (!project(r.x + cosf(ang) * rad, r.y + sinf(ang) * rad, SEA, x, y, z)) { ok = false; continue; }
       if (ok && visibleAt(x, y, z)) {
-        line(px, py, x, y, 0.6f, lite, a);
-        line(px, py + 0.6f, x, y + 0.6f, 0.45f, dark, a / 2);
+        line(px, py, x, y, 0.5f, lite, a);
+        line(px, py + 0.7f, x, y + 0.7f, 0.4f, dark, a / 2);
       }
       px = x; py = y; ok = true;
     }
@@ -2257,34 +2398,14 @@ static uint32_t s_usTerrain = 0, s_usThings = 0, s_usPresent = 0;
 static uint16_t *s_buf[2] = {nullptr, nullptr};
 static int s_cur = 0;
 
-// --- the full-size picture ---------------------------------------------------------------
-//
-// White Heron++ keeps the original's soft half-size land (228 x 140) but
-// shows it on a full-size picture (456 x 280): the land is enlarged with a
-// filter that keeps edges, then the heron, the rings, the lanterns and all
-// the text are drawn on top at full size with smooth edges. Two full-size
-// pictures in PSRAM: one goes out to the panel while the next is made.
 static const int SW = HalfRes::W, SH = HalfRes::H;
-static uint16_t *s_full[2] = {nullptr, nullptr};
-static int s_fullCur = 0;
-static uint16_t *s_fullFront = nullptr; // the finished picture to send
-static uint16_t *s_dmaRows[2] = {nullptr, nullptr}; // 8 panel rows each, for the fast bus
-static const int DROWS = 8;
-static bool s_dmaFast = false; // the row buffers are DMA-capable fast memory
-static uint32_t s_usUpscale = 0;
+static uint32_t s_usStrips = 0;
+static uint32_t s_usPart[4]; // sky, terrain, reflections, grade (us, summed)
 
 static inline uint32_t sp565(uint32_t c) { return (c | (c << 16)) & 0x07E0F81F; }
 static inline uint16_t unsp(uint32_t s) { s &= 0x07E0F81F; return (uint16_t)(s | (s >> 16)); }
 // Rough brightness, for telling edges: 0..~250.
 static inline int luma565(uint32_t c) { return ((c >> 11) << 1) + ((c >> 5) & 63) * 2 + (c & 31); }
-
-// The land, twice the size. Each frame pixel P becomes four screen pixels;
-// each of them is half a smooth (bilinear) blend of P and its neighbours
-// toward that corner and half a sharp pick: P, or the neighbour on both
-// sides of the corner when those two agree and differ from the others (a
-// diagonal edge, as in Scale2x). Smooth slopes stay smooth, the edges of
-// hills against the sky become clean diagonal lines rather than steps.
-static void upscaleRows(int y0, int y1);
 
 // --- haze and colour grading ---------------------------------------------------------------
 //
@@ -2349,105 +2470,395 @@ static void gradeHaze() {
   }
 }
 
-static void upscaleRows(int y0, int y1) {
-  const int T = 14; // brightness difference that counts as an edge
-  for (int y = y0; y < y1; y++) {
-    const uint16_t *rU = s_frame + (y > 0 ? y - 1 : 0) * FW, *rP = s_frame + y * FW, *rD = s_frame + (y < FH - 1 ? y + 1 : y) * FW;
-    uint16_t *o0 = s_full[s_fullCur] + (2 * y) * SW, *o1 = o0 + SW;
-    uint32_t cl = rP[0], cul = rU[0], cdl = rD[0];
-    uint32_t P = rP[0], U = rU[0], D = rD[0];
-    for (int x = 0; x < FW; x++) {
-      int xr = x < FW - 1 ? x + 1 : x;
-      uint32_t R = rP[xr], UR = rU[xr], DR = rD[xr];
-      uint32_t sP = sp565(P), sU = sp565(U), sD = sp565(D), sL = sp565(cl), sR = sp565(R);
-      uint32_t p9 = sP * 9;
-      int lP = luma565(P), lU = luma565(U), lD = luma565(D), lL = luma565(cl), lR = luma565(R);
-      bool eUL = abs(lU - lL) < T, eUR = abs(lU - lR) < T, eDL = abs(lD - lL) < T, eDR = abs(lD - lR) < T;
-      bool dU = abs(lU - lP) >= T, dD = abs(lD - lP) >= T;
-      // Sharp picks (Scale2x with a tolerance).
-      uint32_t k0 = (eUL && dU && !eUR && !eDL) ? sU : sP;
-      uint32_t k1 = (eUR && dU && !eUL && !eDR) ? sU : sP;
-      uint32_t k2 = (eDL && dD && !eDR && !eUL) ? sD : sP;
-      uint32_t k3 = (eDR && dD && !eDL && !eUR) ? sD : sP;
-      // Smooth blends: 9/16 P, 3/16 each side, 1/16 the corner.
-      uint32_t b0 = p9 + (sU + sL) * 3 + sp565(cul);
-      uint32_t b1 = p9 + (sU + sR) * 3 + sp565(UR);
-      uint32_t b2 = p9 + (sD + sL) * 3 + sp565(cdl);
-      uint32_t b3 = p9 + (sD + sR) * 3 + sp565(DR);
-      o0[2 * x] = unsp((b0 + (k0 << 4)) >> 5);
-      o0[2 * x + 1] = unsp((b1 + (k1 << 4)) >> 5);
-      o1[2 * x] = unsp((b2 + (k2 << 4)) >> 5);
-      o1[2 * x + 1] = unsp((b3 + (k3 << 4)) >> 5);
-      cl = P; cul = U; cdl = D;
-      P = R; U = UR; D = DR;
+// The land, twice the size: linear between the frame's pixels across and
+// down (each frame pixel stays where it was; the new pixels between are
+// the average of their two or four neighbours). No stair-steps, slopes and
+// skylines stay smooth, and an average of two RGB565 pixels is three
+// operations: (a & b) + (((a ^ b) & 0xF7DE) >> 1).
+static inline uint32_t avg565(uint32_t a, uint32_t b) { return (a & b) + (((a ^ b) & 0xF7DE) >> 1); }
+
+// --- strips: the full-size screen, a few panel rows at a time ------------------------------
+//
+// The panel is portrait: each of its 456 rows is one screen column, 280
+// pixels from top to bottom of the screen (bottom to top when the board is
+// flipped). The screen is made in strips of STRIP_H panel rows on both
+// cores, each taking the next strip from a shared counter: the land's
+// column is enlarged straight into each row, the recorded picture is drawn
+// over it turned a quarter round (the panel's way), and the strip is sent.
+// Strips follow each other in the panel's own order, so the whole frame
+// goes out through one window, each strip queued as soon as the last is
+// out. Everything stays in fast memory; no full-size picture is kept.
+
+static const int STRIP_H = 12, STRIPS = SW / STRIP_H, SLOTS = 4;
+static uint16_t *s_port[SLOTS] = {}; // strips, in the panel's order (and byte order, for DMA)
+static int s_nextStrip = 0;
+static volatile int s_sentStrips = 0; // strips wholly out: their slots are free
+static volatile uint8_t s_ready[STRIPS];
+static bool s_flip = false;           // this frame: the board is upside down
+#ifndef PC_SIM
+static Arduino_ESP32QSPI *s_bus = nullptr; // the DMA path, when the slots are DMA-capable
+#endif
+
+// Screen (full size, continuous) -> panel: a quarter turn.
+static inline void toPanel(float X, float Y, float &px, float &py) {
+  if (s_flip) { px = SH - Y; py = X; }
+  else { px = Y; py = SW - X; }
+}
+// The screen columns [x0, x1) a strip of panel rows [r0, r0 + STRIP_H) shows.
+static inline void stripCols(int r0, int &x0, int &x1) {
+  if (s_flip) { x0 = r0; x1 = r0 + STRIP_H; }
+  else { x0 = SW - r0 - STRIP_H; x1 = SW - r0; }
+}
+
+// One strip's land: each panel row is a screen column, enlarged from the
+// frame (half columns averaged across, half rows averaged down).
+static void IRAM_ATTR upscaleStrip(uint16_t *out, int r0) {
+  uint16_t col[FH];
+  for (int r = 0; r < STRIP_H; r++) {
+    int py = r0 + r, X = s_flip ? py : SW - 1 - py;
+    int sx = X >> 1;
+    const uint16_t *src = s_frame + sx;
+    if ((X & 1) && sx + 1 < FW) for (int sy = 0; sy < FH; sy++) col[sy] = (uint16_t)avg565(src[sy * FW], src[sy * FW + 1]);
+    else for (int sy = 0; sy < FH; sy++) col[sy] = src[sy * FW];
+    uint16_t *o = out + r * SH;
+    if (!s_flip) {
+      for (int sy = 0; sy < FH; sy++) {
+        uint32_t a = col[sy], b = col[sy + 1 < FH ? sy + 1 : sy];
+        o[2 * sy] = (uint16_t)a; o[2 * sy + 1] = (uint16_t)avg565(a, b);
+      }
+    } else {
+      for (int sy = 0; sy < FH; sy++) {
+        uint32_t a = col[sy], b = col[sy + 1 < FH ? sy + 1 : sy];
+        o[SH - 1 - 2 * sy] = (uint16_t)a; o[SH - 2 - 2 * sy] = (uint16_t)avg565(a, b);
+      }
     }
   }
 }
 
-// On the second core: send the last finished picture to the panel, turned
-// to the panel's portrait rows (a screen column each).
-static void presentFull(const uint16_t *pic) {
-  const bool flipped = s_gfx->flipped();
-#ifndef PC_SIM
-  Arduino_ESP32QSPI *bus = HalfRes::fastBus();
-  if (bus && s_dmaFast) {
-    Arduino_TFT *tft = static_cast<Arduino_TFT *>(s_panel);
-    tft->startWrite();
-    tft->writeAddrWindow(0, 0, SH, SW);
-    bus->pixelsBegin();
-    int k = 0;
-    for (int py0 = 0; py0 < SW; py0 += DROWS, k ^= 1) {
-      uint16_t *rows = s_dmaRows[k];
-      // Panel row py is screen column (flipped ? py : SW-1-py), read top to
-      // bottom (bottom to top when flipped); 8 columns at once so each
-      // screen row is read in one short run.
-      for (int ly = 0; ly < SH; ly++) {
-        const uint16_t *src = pic + ly * SW;
-        int px = flipped ? SH - 1 - ly : ly;
-        for (int r = 0; r < DROWS; r++) {
-          int py = py0 + r;
-          uint32_t c = src[flipped ? py : SW - 1 - py];
-          rows[r * SH + px] = (uint16_t)((c >> 8) | (c << 8));
-        }
+// A glyph pixel (a px square at screen x, y) into the strip, turned.
+static void glyphStrip(uint16_t *buf, int r0, int lx, int ly, unsigned char ch, int px, uint16_t col) {
+  for (int cx = 0; cx < 5; cx++) {
+    uint8_t bits = font[ch * 5 + cx];
+    for (int cy = 0; cy < 8; cy++, bits >>= 1) {
+      if (!(bits & 1)) continue;
+      int X0 = lx + cx * px, Y0 = ly + cy * px;
+      // Panel rows [ra, rb), columns [ca, cb) of this square.
+      int ra, rb, ca, cb;
+      if (s_flip) { ra = X0; rb = X0 + px; ca = SH - Y0 - px; cb = SH - Y0; }
+      else { ra = SW - X0 - px; rb = SW - X0; ca = Y0; cb = Y0 + px; }
+      if (ra < r0) ra = r0;
+      if (rb > r0 + STRIP_H) rb = r0 + STRIP_H;
+      if (ca < 0) ca = 0;
+      if (cb > SH) cb = SH;
+      for (int r = ra; r < rb; r++) {
+        uint16_t *row = buf + (r - r0) * SH;
+        for (int c = ca; c < cb; c++) row[c] = col;
       }
-      bus->pixelsQueue(rows, DROWS * SH); // goes out while the next is filled
     }
-    bus->pixelsEnd();
-    tft->endWrite();
+  }
+}
+
+// A convex polygon with smooth edges into a strip (panel coordinates,
+// opaque): Raster's smooth polygon, with each edge's slope found once and
+// the edge pixels blended in integers.
+static inline uint16_t blend32(uint32_t d, uint32_t c, uint32_t t) { // t: 0..32
+  return unsp((sp565(d) * (32 - t) + sp565(c) * t) >> 5);
+}
+static void IRAM_ATTR rampRow(uint16_t *p, float l0, float l1, float q0, float q1, uint16_t c, float a) {
+  if (l1 - l0 < 1) { float m = (l0 + l1) * 0.5f; l0 = m - 0.5f; l1 = m + 0.5f; }
+  if (q1 - q0 < 1) { float m = (q0 + q1) * 0.5f; q0 = m - 0.5f; q1 = m + 0.5f; }
+  if (q1 < -1 || l0 > SH + 1) return;
+  int x0 = (int)floorf(l0), x1 = (int)ceilf(q1);
+  if (x0 < 0) x0 = 0;
+  if (x1 > SH) x1 = SH;
+  if (x1 <= x0) return;
+  int m0 = (int)ceilf(l1 - 0.5f), m1 = (int)floorf(q0 - 0.5f) + 1;
+  if (m1 <= m0) m0 = m1 = x1;
+  if (m0 < x0) m0 = x0;
+  if (m0 > x1) m0 = x1;
+  if (m1 < m0) m1 = m0;
+  if (m1 > x1) m1 = x1;
+  const float il = a * 32 / (l1 - l0), ir = a * 32 / (q1 - q0); // coverage x alpha, in 1/32
+  for (int x = x0; x < m0; x++) {
+    float xc = x + 0.5f, cl = (xc - l0) * il, cr = (q1 - xc) * ir, cv = cl < cr ? cl : cr;
+    int t = (int)(cv + 0.5f);
+    if (t >= 32) p[x] = c; else if (t > 0) p[x] = blend32(p[x], c, (uint32_t)t);
+  }
+  int ai = (int)(a * 32 + 0.5f);
+  if (ai >= 32) for (int x = m0; x < m1; x++) p[x] = c;
+  else if (ai > 0) for (int x = m0; x < m1; x++) p[x] = blend32(p[x], c, (uint32_t)ai);
+  for (int x = m1; x < x1; x++) {
+    float xc = x + 0.5f, cl = (xc - l0) * il, cr = (q1 - xc) * ir, cv = cl < cr ? cl : cr;
+    int t = (int)(cv + 0.5f);
+    if (t >= 32) p[x] = c; else if (t > 0) p[x] = blend32(p[x], c, (uint32_t)t);
+  }
+}
+static void IRAM_ATTR aaPolyStrip(uint16_t *buf, int r0, const float *xy, int n, uint16_t c) {
+  float ymin = xy[1], ymax = xy[1];
+  for (int i = 1; i < n; i++) { float y = xy[i * 2 + 1]; if (y < ymin) ymin = y; if (y > ymax) ymax = y; }
+  int ra = (int)floorf(ymin), rb = (int)floorf(ymax);
+  if (ra < r0) ra = r0;
+  if (rb > r0 + STRIP_H - 1) rb = r0 + STRIP_H - 1;
+  if (ra > rb) return;
+  // Each sloping edge: its top, bottom, x at the top, and dx/dy.
+  float elo[16], ehi[16], ex[16], es[16];
+  int ne = 0;
+  for (int i = 0; i < n; i++) {
+    int j = i + 1 < n ? i + 1 : 0;
+    float x0 = xy[i * 2], y0 = xy[i * 2 + 1], x1 = xy[j * 2], y1 = xy[j * 2 + 1];
+    if (y0 == y1) continue;
+    if (y0 > y1) { float t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
+    elo[ne] = y0; ehi[ne] = y1; ex[ne] = x0; es[ne] = (x1 - x0) / (y1 - y0); ne++;
+  }
+  auto edges = [&](float y, float &l, float &r) {
+    l = 1e9f; r = -1e9f;
+    for (int e = 0; e < ne; e++)
+      if (y >= elo[e] && y <= ehi[e]) { float x = ex[e] + (y - elo[e]) * es[e]; if (x < l) l = x; if (x > r) r = x; }
+    return r >= l;
+  };
+  for (int yi = ra; yi <= rb; yi++) {
+    float ya = yi > ymin ? (float)yi : ymin, yb = yi + 1 < ymax ? (float)(yi + 1) : ymax;
+    float fy = yb - ya;
+    if (fy <= 0.002f) continue;
+    float la, rta, lb, rtb;
+    if (!edges(ya + 0.001f, la, rta) || !edges(yb - 0.001f, lb, rtb)) continue;
+    float l0 = la < lb ? la : lb, l1 = la < lb ? lb : la, q0 = rta < rtb ? rta : rtb, q1 = rta < rtb ? rtb : rta;
+    for (int i = 0; i < n; i++) {
+      float vy = xy[i * 2 + 1];
+      if (vy > ya && vy < yb) { float vx = xy[i * 2]; if (vx < l0) l0 = vx; if (vx > q1) q1 = vx; }
+    }
+    if (l1 > q1) l1 = q1;
+    if (q0 < l0) q0 = l0;
+    rampRow(buf + (yi - r0) * SH, l0, l1, q0, q1, c, fy);
+  }
+}
+
+static inline int coreNo();
+static uint32_t s_kindCyc[8], s_kindN[7]; // main core: replay cycles by op kind (7: smooth polys)
+// The recorded picture, turned onto the strip.
+static void replayStrip(uint16_t *buf, int r0) {
+  Raster::target(buf, SH, STRIP_H, r0);
+  Raster::setScale(1);
+  int sx0, sx1;
+  stripCols(r0, sx0, sx1);
+  const float turn = s_flip ? PI_F / 2 : -PI_F / 2;
+  uint8_t sm = 2;
+  for (int k = 0; k < s_nOps; k++) {
+    const Op &o = s_ops[k];
+    if (o.x1 < sx0 || o.x0 >= sx1) continue;
+    const float *f = s_fpool + o.at;
+    if (o.kind != OP_TEXT && o.size != sm) { sm = o.size; Raster::smooth(sm); }
+#ifndef PC_SIM
+    uint32_t cc0 = xthal_get_ccount();
+#endif
+    switch (o.kind) {
+      case OP_POLY: {
+        float p[32];
+        for (int i = 0; i < o.n; i++) toPanel(f[i * 2] * 2, f[i * 2 + 1] * 2, p[i * 2], p[i * 2 + 1]);
+        if (o.size && o.a == 255) aaPolyStrip(buf, r0, p, o.n, o.c);
+        else Raster::poly(p, o.n, o.c, o.a);
+        break;
+      }
+      case OP_LINE: {
+        float ax, ay, bx, by;
+        toPanel(f[0] * 2, f[1] * 2, ax, ay); toPanel(f[2] * 2, f[3] * 2, bx, by);
+        Raster::line(ax, ay, bx, by, f[4] * 2, o.c, o.a);
+        break;
+      }
+      case OP_ELLIPSE: {
+        float cx, cy;
+        toPanel(f[0] * 2, f[1] * 2, cx, cy);
+        Raster::ellipse(cx, cy, f[3] * 2, f[2] * 2, o.c, o.a);
+        break;
+      }
+      case OP_ELLROT: {
+        float cx, cy;
+        toPanel(f[0] * 2, f[1] * 2, cx, cy);
+        Raster::ellipseRot(cx, cy, f[2] * 2, f[3] * 2, f[4] + turn, o.c, o.a);
+        break;
+      }
+      case OP_RECT:
+      case OP_RRECT: {
+        float ax, ay, bx, by;
+        toPanel(f[0] * 2, f[1] * 2, ax, ay); toPanel((f[0] + f[2]) * 2, (f[1] + f[3]) * 2, bx, by);
+        float x = fminf(ax, bx), y = fminf(ay, by), w = fabsf(bx - ax), h = fabsf(by - ay);
+        if (o.kind == OP_RECT) Raster::rect(x, y, w, h, o.c, o.a);
+        else Raster::roundRect(x, y, w, h, f[4] * 2, o.c, o.a);
+        break;
+      }
+      case OP_TEXT: {
+        const char *s = s_cpool + o.str;
+        int x = (int)f[0] * 2, y = (int)f[1] * 2, px = 2 * (int)f[2], cw = 6 * px;
+        // Only the letters in this strip's columns (with the shadow's 2).
+        int len = (int)strlen(s), i0 = (sx0 - x - 2) / cw - 1, i1 = (sx1 - x) / cw + 1;
+        if (i0 < 0) i0 = 0;
+        if (i1 > len) i1 = len;
+        if (o.n) for (int i = i0; i < i1; i++) glyphStrip(buf, r0, x + 2 + i * cw, y + 2, (unsigned char)s[i], px, 0);
+        for (int i = i0; i < i1; i++) glyphStrip(buf, r0, x + i * cw, y, (unsigned char)s[i], px, o.c);
+        break;
+      }
+    }
+#ifndef PC_SIM
+    if (coreNo() == 1) { s_kindCyc[o.kind + (o.size && o.kind == OP_POLY ? 7 : 0)] += xthal_get_ccount() - cc0; s_kindN[o.kind]++; }
+#endif
+  }
+  Raster::smooth(false);
+}
+
+static volatile uint32_t s_prof[2][4]; // per core: upscale, replay, byte swap, wait (us)
+static uint32_t s_spin[4]; // main: sending us, idle loops; frame: wait for the second core us, soft us
+static inline int coreNo() {
+#ifndef PC_SIM
+  return xPortGetCoreID() & 1;
+#else
+  return 0;
+#endif
+}
+
+static void drawStrip(int k, uint16_t *port) {
+  const int r0 = k * STRIP_H, cn = coreNo();
+  uint32_t q0 = micros();
+  upscaleStrip(port, r0);
+  uint32_t q1 = micros();
+  replayStrip(port, r0);
+  uint32_t q2 = micros();
+#ifndef PC_SIM
+  if (s_bus) { // the panel's byte order, for DMA
+    uint32_t *w = (uint32_t *)port;
+    for (int i = 0; i < STRIP_H * SH / 2; i++) { uint32_t v = w[i]; w[i] = ((v & 0x00ff00ff) << 8) | ((v >> 8) & 0x00ff00ff); }
+  }
+#endif
+  uint32_t q3 = micros();
+  s_prof[cn][0] += q1 - q0; s_prof[cn][1] += q2 - q1; s_prof[cn][2] += q3 - q2;
+}
+
+// Strips queued to the bus, and how many of them are out. The driver sends
+// queued strips from its interrupt, so this core never waits on the wire.
+static int s_queued = 0, s_out = 0, s_lostQueue = 0;
+static inline void collectSent() {
+#ifndef PC_SIM
+  if (s_bus) { s_out += s_bus->pixelsCollect(false); return; }
+#endif
+  s_out = s_queued;
+}
+static void sendStrip(int k) {
+#ifndef PC_SIM
+  if (s_bus) {
+    // Queued, it goes out by itself; if the driver won't queue it, it goes
+    // the waiting way (and counts as out at once).
+    if (s_bus->pixelsQueueAsync(s_port[k % SLOTS], STRIP_H * SH)) s_queued++;
+    else { s_bus->pixelsQueue(s_port[k % SLOTS], STRIP_H * SH); while (!s_bus->pixelsIdle()) {} s_queued++; s_out++; s_lostQueue++; }
     return;
   }
 #endif
-  uint16_t *rows = s_dmaRows[0];
-  if (!rows) return;
-  for (int py0 = 0; py0 < SW; py0 += DROWS) {
-    for (int ly = 0; ly < SH; ly++) {
-      const uint16_t *src = pic + ly * SW;
-      int px = flipped ? SH - 1 - ly : ly;
-      for (int r = 0; r < DROWS; r++) {
-        int py = py0 + r;
-        rows[r * SH + px] = src[flipped ? py : SW - 1 - py];
-      }
-    }
-    s_panel->draw16bitRGBBitmap(0, py0, rows, SH, DROWS);
+  s_panel->draw16bitRGBBitmap(0, k * STRIP_H, s_port[k % SLOTS], SH, STRIP_H);
+  s_queued++;
+}
+
+static inline int takeStrip() { return __atomic_fetch_add(&s_nextStrip, 1, __ATOMIC_ACQ_REL); }
+static inline bool stripReady(int k) { return __atomic_load_n(&s_ready[k], __ATOMIC_ACQUIRE); }
+static void drawTaken(int k) {
+  drawStrip(k, s_port[k % SLOTS]);
+  __atomic_store_n(&s_ready[k], 1, __ATOMIC_RELEASE);
+}
+
+// On the second core: take strips until none are left.
+static void stripJob(int, int) {
+  for (;;) {
+    int k = takeStrip();
+    if (k >= STRIPS) break;
+    uint32_t w0 = micros();
+    while (k - SLOTS >= s_sentStrips) {} // its slot is still waiting to go out
+    s_prof[0][3] += micros() - w0;
+    drawTaken(k);
   }
 }
 
-static void presentJob(int, int) {
-  uint32_t t = micros();
-  presentFull(s_fullFront);
-  s_usPresent += micros() - t;
+#ifdef PC_SIM
+bool g_opStats = false;
+static void opStats() {
+  int cnt[7] = {0};
+  for (int k = 0; k < s_nOps; k++) cnt[s_ops[k].kind]++;
+  const char *nm[7] = {"poly", "line", "ellipse", "ellrot", "rect", "rrect", "text"};
+  for (int i = 0; i < 7; i++) printf("  %-8s n=%4d\n", nm[i], cnt[i]);
+}
+#endif
+
+static void renderStrips() {
+#ifdef PC_SIM
+  if (g_opStats) { opStats(); g_opStats = false; }
+#endif
+  uint32_t t0 = micros();
+  s_flip = s_gfx->flipped();
+  bool both = true;
+#ifdef PC_SIM
+  both = false;
+#endif
+  memset((void *)s_ready, 0, sizeof(s_ready));
+  s_sentStrips = 0;
+  __atomic_store_n(&s_nextStrip, 0, __ATOMIC_RELEASE);
+#ifndef PC_SIM
+  if (s_bus) { // one window for the whole frame, filled strip by strip
+    Arduino_TFT *tft = static_cast<Arduino_TFT *>(s_panel);
+    tft->startWrite();
+    tft->writeAddrWindow(0, 0, SH, SW);
+    s_bus->pixelsBegin();
+  }
+#endif
+  if (both) runAsync(stripJob);
+  // This core queues each strip, in order, as soon as it is made (two at
+  // most in flight), and between those makes strips itself.
+  s_queued = s_out = 0;
+  uint32_t lastOut = millis();
+  int seen = 0;
+  while (s_out < STRIPS) {
+    if (s_out != seen) { seen = s_out; lastOut = millis(); }
+    else if (millis() - lastOut > 300) { // the driver lost a strip: don't hang on it
+      Serial.printf("Crane++: strips stalled at %d of %d (queued %d)\n", s_out, STRIPS, s_queued);
+      break;
+    }
+    uint32_t c0 = micros();
+    collectSent();
+    s_spin[1] += micros() - c0;
+    s_sentStrips = s_out; // those slots are free
+    if (s_queued < STRIPS && s_queued - s_out < 2 && stripReady(s_queued)) {
+      uint32_t q = micros();
+      sendStrip(s_queued);
+      s_spin[0] += micros() - q;
+      continue;
+    }
+    int n = __atomic_load_n(&s_nextStrip, __ATOMIC_ACQUIRE);
+    if (n < STRIPS && n - SLOTS < s_sentStrips &&
+        __atomic_compare_exchange_n(&s_nextStrip, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      drawTaken(n);
+      continue;
+    }
+  }
+  if (both) waitAsync();
+#ifndef PC_SIM
+  if (s_bus) {
+    s_bus->pixelsEnd();
+    static_cast<Arduino_TFT *>(s_panel)->endWrite();
+  }
+#endif
+  s_usPresent += micros() - t0;
 }
 
-static void drawWorld() {
-  uint32_t t0 = micros();
-  drawSky();
-  drawTerrain();
-  // The land is drawn and the second core is free again: it sends the last
-  // frame to the panel while this one finishes this frame.
-  if (s_fullFront) runAsync(presentJob);
+static void reflectGradeJob(int, int) {
+  uint32_t a = micros();
   drawReflections();
+  uint32_t b = micros();
   gradeHaze();
-  uint32_t t1 = micros();
+  s_usPart[2] += b - a; s_usPart[3] += micros() - b;
+}
+
+// The soft things, into the half-size land once it is mirrored and graded:
+// smoke, the heron's shadow, the sun's glow, rings on the water, the glow of
+// rings and lanterns, and her reflection.
+static bool s_hudBar = false; // the HUD's translucent band, drawn soft
+static void drawSoft() {
+  if (s_hudBar) Raster::rect(0, 0, FW, 13, rgb(0x000000), 80); // the HUD's band: soft, and four times fewer pixels here
+  s_hudBar = false;
   // Soft things stay in the half-size land: smoke and the heron's shadow.
   drawSmoke();
   float gz = groundAt(s_x, s_y), ssx, ssy, szc;
@@ -2455,19 +2866,44 @@ static void drawWorld() {
   if (s_mode != Mode::Dying && gz > SEA + 0.5f && project(s_x, s_y, gz, ssx, ssy, szc)) {
     float r = 5.5f * SCALE / szc;
     float a = clampf(1 - (s_alt - gz) / 90, 0.15f, 0.6f);
-    ellipse(ssx, ssy, r, r * 0.32f, rgb(0x000000), (uint8_t)(110 * a));
+    Raster::ellipse(ssx, ssy, r, r * 0.32f, rgb(0x000000), (uint8_t)(110 * a));
   }
-  // The land, enlarged to the full-size picture...
-  uint32_t tu = micros();
-  upscaleRows(0, FH);
-  s_usUpscale += micros() - tu;
-  // ...and everything else drawn on it at full size, with smooth edges, in
-  // the same frame coordinates as before.
-  target(s_full[s_fullCur], SW, SH);
-  setScale(2);
-  Raster::smooth(true);
-  s_txtK = 2;
   drawSunGlow();
+  {
+    // The water's rings and her reflection are soft things: into the land.
+    float tumA = s_mode == Mode::Dying && !s_landWater ? s_modeT : 0;
+    HeronPose rp;
+    rp.flap = s_flap; rp.glide = s_glide; rp.fold = s_fold; rp.legs = s_legs; rp.neck = s_neck;
+    float rz = s_alt - tumA * tumA * 8;
+    drawRipples();
+    s_softPart = true;
+    if (s_mode != Mode::Ending)
+      for (const Ring &g : s_ring) if (g.on) drawRing(g);
+    for (const Lantern &l : s_lan) if (l.on) drawLantern(l);
+    s_softPart = false;
+    if (waterAt(s_x, s_y) && rz - SEA < 45 && tumA == 0)
+      drawHeron(s_x, s_y, rz, s_yaw, s_bank, clampf(s_vz * 0.012f, -0.35f, 0.35f) + s_stand * 0.6f, rp, true,
+                (uint8_t)(130 * (1 - (rz - SEA) / 45)));
+  }
+}
+
+static void drawWorld() {
+  uint32_t t0 = micros();
+  drawSky();
+  uint32_t ta = micros();
+  drawTerrain();
+  uint32_t tb = micros();
+  // The second core mirrors the water and grades the land while this one
+  // records everything drawn over it (which reads only the depths).
+  runAsync(reflectGradeJob);
+  uint32_t t1 = micros();
+  s_usPart[0] += ta - t0; s_usPart[1] += tb - ta;
+  // Everything else is recorded, to be drawn at full size over the
+  // enlarged land strip by strip (see Strips).
+  s_record = true;
+  // Hard edges are already fine at full size and cost far less to replay;
+  // only the heron gets smooth ones (drawHeron turns them on and off).
+  smoothOps(false);
   for (const Boat &b : s_boat) if (b.on) drawBoat(b);
   drawFlocks();
   if (s_mode != Mode::Ending)
@@ -2482,9 +2918,6 @@ static void drawWorld() {
   hp.flap = s_flap; hp.glide = s_glide; hp.fold = s_fold; hp.legs = s_legs; hp.neck = s_neck;
   float hz = s_alt - tum * tum * 8, hyaw = s_yaw + tum * 3, hbank = s_bank + tum * 5;
   float hpitch = clampf(s_vz * 0.012f, -0.35f, 0.35f) + tum * 2 + s_stand * 0.6f;
-  drawRipples();
-  if (waterAt(s_x, s_y) && hz - SEA < 45) // her reflection, fading with height
-    drawHeron(s_x, s_y, hz, hyaw, hbank, hpitch, hp, true, (uint8_t)(130 * (1 - (hz - SEA) / 45)));
   drawHeron(s_x, s_y, hz, hyaw, hbank, hpitch, hp);
   drawDrops();
   pushTrail();
@@ -2502,7 +2935,7 @@ static void drawWorld() {
 
 static void drawHud() {
   char b[32];
-  rect(0, 0, FW, 13, rgb(0x000000), 80);
+  s_hudBar = true;
   circle(7, 6.5f, 4, rgb(0xffb050), 120);
   rect(5, 4, 4, 5, rgb(0xff8a30));
   if (s_story) snprintf(b, sizeof(b), "%d/%d", s_wishes, CHAPTERS[s_chapter].need);
@@ -2529,11 +2962,13 @@ static uint32_t storyTotal() {
 }
 
 static void render() {
-  waitAsync(); // the picture about to be drawn into may still be going out
+  waitAsync();
   target(s_frame, FW, FH);
   setScale(1);
   Raster::smooth(false);
   s_txtK = 1;
+  s_record = false;
+  listReset();
   s_frameNo++;
   Cam saved = s_cam;
   if (s_shake > 0) { // a jolt: a ring, a crash
@@ -2651,11 +3086,17 @@ static void render() {
       break;
     }
   }
-  // The picture is done: it goes out (on the second core, once the next
-  // frame's land is drawn) while the next one is made in the other buffer.
+  // The list is done; once the land is mirrored and graded, the soft things
+  // go into it, then the screen is made and sent in strips.
+  s_record = false;
+  uint32_t w0 = micros();
+  waitAsync();
+  uint32_t w1 = micros();
+  Raster::smooth(false);
+  drawSoft();
+  s_spin[2] += w1 - w0; s_spin[3] += micros() - w1;
+  renderStrips();
   s_front = s_frame;
-  s_fullFront = s_full[s_fullCur];
-  s_fullCur ^= 1;
 }
 
 static void buildWorld(int which, int tod) {
@@ -2703,8 +3144,29 @@ static void *fastOnly(size_t n) {
   return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
+static void freeStrips() {
+  for (int k = 0; k < SLOTS; k++) { heap_caps_free(s_port[k]); s_port[k] = nullptr; }
+  heap_caps_free(s_ops); s_ops = nullptr;
+  heap_caps_free(s_fpool); s_fpool = nullptr;
+  heap_caps_free(s_cpool); s_cpool = nullptr;
+#ifndef PC_SIM
+  s_bus = nullptr;
+#endif
+}
+
 bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   if (s_active) return true;
+#ifndef PC_SIM
+  // The second core's helper first, while fast memory is plentiful: its
+  // stack holds the land's per-column arrays, and in PSRAM (where a late
+  // stack can land) that core drew its half of the land half as fast.
+  if (!s_worker) {
+    s_go = xSemaphoreCreateBinary();
+    s_done = xSemaphoreCreateBinary();
+    if (xTaskCreatePinnedToCore(workerTask, "cranepp3d", 6144, nullptr, 2, &s_worker, 0) != pdPASS) s_worker = nullptr;
+  }
+  Serial.printf("Crane++: helper task %s\n", s_worker ? "on the second core" : "missing (one core)");
+#endif
   s_gfx = gfx;
   s_panel = panel;
   const size_t FB = (size_t)FW * FH * 2;
@@ -2723,24 +3185,25 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
   Serial.printf("Crane++: internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #endif
-  // The two full-size pictures (PSRAM) and the rows sent from them (fast
-  // DMA memory when there is room).
+  // The strips (fast DMA memory when there is room) and the display list (PSRAM).
   s_buf[1] = nullptr;
-  for (int k = 0; k < 2; k++) s_full[k] = (uint16_t *)heap_caps_malloc((size_t)SW * SH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  s_dmaFast = true;
-  for (int k = 0; k < 2; k++) s_dmaRows[k] = (uint16_t *)heap_caps_malloc(DROWS * SH * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  if (!s_dmaRows[0] || !s_dmaRows[1]) {
-    heap_caps_free(s_dmaRows[0]); heap_caps_free(s_dmaRows[1]);
-    s_dmaRows[1] = nullptr;
-    s_dmaRows[0] = (uint16_t *)heap_caps_malloc(DROWS * SH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_dmaFast = false;
+  bool dma = true;
+  for (int k = 0; k < SLOTS; k++) {
+    s_port[k] = (uint16_t *)heap_caps_malloc(SH * STRIP_H * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!s_port[k]) { dma = false; s_port[k] = (uint16_t *)heap_caps_malloc(SH * STRIP_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
   }
-  if (!s_full[0] || !s_full[1] || !s_dmaRows[0]) {
-    for (int k = 0; k < 2; k++) { heap_caps_free(s_full[k]); s_full[k] = nullptr; heap_caps_free(s_dmaRows[k]); s_dmaRows[k] = nullptr; }
+#ifndef PC_SIM
+  s_bus = dma ? HalfRes::fastBus() : nullptr;
+#endif
+  s_ops = (Op *)heap_caps_malloc(sizeof(Op) * MAXOPS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_fpool = (float *)heap_caps_malloc(sizeof(float) * MAXF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_cpool = (char *)heap_caps_malloc(MAXCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  bool stripsOk = s_ops && s_fpool && s_cpool;
+  for (int k = 0; k < SLOTS; k++) stripsOk = stripsOk && s_port[k];
+  if (!stripsOk) {
+    freeStrips();
     heap_caps_free(s_buf[0]); s_buf[0] = nullptr; // so the check below gives up cleanly
   }
-  s_fullCur = 0;
-  s_fullFront = nullptr;
   bool mipFast = (s_mip2 = (uint32_t *)fastOnly((size_t)N * N / 4)) != nullptr;
   if (!s_mip2) s_mip2 = (uint32_t *)heap_caps_malloc((size_t)N * N / 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!s_buf[0] || !s_depth || !s_map || !s_clouds || !s_mip1 || !s_mip2 || !s_mem) {
@@ -2754,17 +3217,17 @@ bool enter(LandscapeGFX *gfx, Arduino_GFX *panel) {
     Serial.println("Crane: not enough memory");
     return false;
   }
-  Serial.printf("Crane++: send rows %s, far map %s\n", s_dmaFast ? "DMA" : "PSRAM (slow path)", mipFast ? "in fast memory" : "in PSRAM");
+#ifndef PC_SIM
+  Serial.printf("Crane++: send slots %s, bus %s, far map %s\n", dma ? "DMA" : "PSRAM (slow path)", s_bus ? "fast (queued DMA)" : "none (slow draw calls)",
+                mipFast ? "in fast memory" : "in PSRAM");
+#endif
+#ifndef PC_SIM
+  Serial.printf("Crane++: after allocating, internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#endif
   s_cur = 0;
   s_frame = s_buf[0];
   s_front = nullptr;
-#ifndef PC_SIM
-  if (!s_worker) {
-    s_go = xSemaphoreCreateBinary();
-    s_done = xSemaphoreCreateBinary();
-    xTaskCreatePinnedToCore(workerTask, "cranepp3d", 6144, nullptr, 2, &s_worker, 0);
-  }
-#endif
   s_prefs.begin("cranepp", false);
   for (int i = 0; i < 4; i++) {
     char k[3] = {'b', (char)('0' + i), 0};
@@ -2803,8 +3266,7 @@ void exit() {
   heap_caps_free(s_buf[0]); heap_caps_free(s_buf[1]);
   s_buf[0] = s_buf[1] = nullptr;
   s_frame = s_front = nullptr;
-  for (int k = 0; k < 2; k++) { heap_caps_free(s_full[k]); s_full[k] = nullptr; heap_caps_free(s_dmaRows[k]); s_dmaRows[k] = nullptr; }
-  s_fullFront = nullptr;
+  freeStrips();
   HalfRes::release();
   heap_caps_free(s_depth); s_depth = nullptr;
   heap_caps_free(s_map); s_map = nullptr;
@@ -2834,7 +3296,11 @@ const uint16_t *frameBuffer() { return s_front ? s_front : s_frame; }
 // Bench: first press, the pilot flies the world on show; each press after
 // makes and flies the next world.
 void benchAutopilot() {
-  if (s_auto) { s_story = false; buildWorld((s_world + 1) & 3, T_DAY); }
+  // First press: Maple Hollow at midday (the same land every time, to
+  // compare builds); each press after: the next world.
+  s_story = false;
+  if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
+  else if (s_world != 0 || s_tod != T_DAY) buildWorld(0, T_DAY);
   s_auto = true;
   newFlight();
   setMode(Mode::Play);
@@ -2942,10 +3408,32 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   frames++;
   if (now - perfAt > 4000) {
     if (perfAt)
-      Serial.printf("Crane++: %.1f fps  terrain %lu  things %lu  upscale %lu  present %lu us\n", frames * 1000.0f / (now - perfAt),
-                    (unsigned long)(s_usTerrain / frames), (unsigned long)(s_usThings / frames), (unsigned long)(s_usUpscale / frames),
-                    (unsigned long)(s_usPresent / frames));
-    perfAt = now; frames = 0; s_usTerrain = s_usThings = s_usPresent = s_usUpscale = 0;
+    {
+      uint32_t f = frames ? frames : 1;
+      Serial.printf("Crane++: %.1f fps  land %lu  things %lu  strips %lu us | main up %lu replay %lu turn %lu wait %lu | second up %lu replay %lu turn %lu wait %lu | ops %d\n",
+                    frames * 1000.0f / (now - perfAt), (unsigned long)(s_usTerrain / f), (unsigned long)(s_usThings / f), (unsigned long)(s_usPresent / f),
+                    (unsigned long)(s_prof[1][0] / f), (unsigned long)(s_prof[1][1] / f), (unsigned long)(s_prof[1][2] / f), (unsigned long)(s_prof[1][3] / f),
+                    (unsigned long)(s_prof[0][0] / f), (unsigned long)(s_prof[0][1] / f), (unsigned long)(s_prof[0][2] / f), (unsigned long)(s_prof[0][3] / f), s_nOps);
+    }
+    Serial.printf("Crane++ land parts us: sky %lu terrain %lu reflect %lu grade %lu\n", (unsigned long)(s_usPart[0] / (frames ? frames : 1)),
+                  (unsigned long)(s_usPart[1] / (frames ? frames : 1)), (unsigned long)(s_usPart[2] / (frames ? frames : 1)), (unsigned long)(s_usPart[3] / (frames ? frames : 1)));
+    Serial.printf("Crane++ parallel us: main half %lu, waiting %lu\n", (unsigned long)(s_parMain / (frames ? frames : 1)), (unsigned long)(s_parWait / (frames ? frames : 1)));
+    s_parMain = s_parWait = 0;
+    Serial.printf("Crane++ main: sending %lu us, collecting %lu us, waiting for grade %lu us, soft %lu us\n", (unsigned long)(s_spin[0] / (frames ? frames : 1)),
+                  (unsigned long)(s_spin[1] / (frames ? frames : 1)), (unsigned long)(s_spin[2] / (frames ? frames : 1)), (unsigned long)(s_spin[3] / (frames ? frames : 1)));
+    memset(s_spin, 0, sizeof(s_spin));
+    {
+      uint32_t f = frames ? frames : 1;
+      Serial.printf("Crane++ replay us/frame (main): poly %lu smooth-poly %lu line %lu ellipse %lu ellrot %lu rect %lu rrect %lu text %lu | n %lu %lu %lu %lu %lu %lu %lu\n",
+                    (unsigned long)(s_kindCyc[0] / 240 / f), (unsigned long)(s_kindCyc[7] / 240 / f), (unsigned long)(s_kindCyc[1] / 240 / f), (unsigned long)(s_kindCyc[2] / 240 / f),
+                    (unsigned long)(s_kindCyc[3] / 240 / f), (unsigned long)(s_kindCyc[4] / 240 / f), (unsigned long)(s_kindCyc[5] / 240 / f), (unsigned long)(s_kindCyc[6] / 240 / f),
+                    (unsigned long)(s_kindN[0] / f), (unsigned long)(s_kindN[1] / f), (unsigned long)(s_kindN[2] / f), (unsigned long)(s_kindN[3] / f),
+                    (unsigned long)(s_kindN[4] / f), (unsigned long)(s_kindN[5] / f), (unsigned long)(s_kindN[6] / f));
+      memset(s_kindCyc, 0, sizeof(s_kindCyc)); memset(s_kindN, 0, sizeof(s_kindN));
+    }
+    memset(s_usPart, 0, sizeof(s_usPart));
+    memset((void *)s_prof, 0, sizeof(s_prof));
+    perfAt = now; frames = 0; s_usTerrain = s_usThings = s_usPresent = 0;
   }
 }
 
@@ -2962,6 +3450,7 @@ void debugCmd(const char *c) {
   if (!strcmp(c, "go")) s_frozen = false;
   else if (!strncmp(c, "flap", 4)) s_flap = (float)atof(c + 4);
   else if (!strcmp(c, "low")) s_simLow = true;
+  else if (!strcmp(c, "stats")) g_opStats = true;
   else if (!strncmp(c, "auto", 4)) s_auto = c[4] == '1';
   else if (!strncmp(c, "wind", 4)) s_wind = (float)atof(c + 4);
   else if (!strncmp(c, "glide", 5)) s_glide = (float)atof(c + 5);

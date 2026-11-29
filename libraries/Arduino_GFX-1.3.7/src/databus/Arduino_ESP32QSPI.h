@@ -23,6 +23,15 @@ public:
   void pixelsBegin();
   void pixelsQueue(const uint16_t *data, uint32_t len);
   void pixelsEnd();
+  // Jigglypuff: whether the transfer left running by pixelsQueue is out,
+  // without waiting for it (finishes it when it is).
+  bool pixelsIdle();
+  // Jigglypuff: the same stream, but each part queued to the driver's
+  // interrupt-driven queue (at most four in flight; the buffer must stay put
+  // until collected). Collect returns how many have finished since the last
+  // call, waiting for all of them when asked. pixelsEnd collects the rest.
+  bool pixelsQueueAsync(const uint16_t *data, uint32_t len); // false: not queued (nothing sent)
+  int pixelsCollect(bool wait);
   void endWrite() override;
   void writeCommand(uint8_t) override;
   void writeCommand16(uint16_t) override;
@@ -50,6 +59,9 @@ private:
   // fills its next buffer while this one goes out. Begin, queue (each at most
   // SPI_MAX_PIXELS_AT_ONCE), end. The window must be set first.
   bool _pend = false, _pfirst = true;
+  spi_transaction_ext_t _qt[4]; // one per transfer in flight (the driver keeps using it until collected)
+  uint8_t _qn = 0;
+  int _inflight = 0;
   bool _pollOk = true; // whether the last POLL_START got the bus (see POLL_END)
   INLINE void POLL_START();
   INLINE void POLL_END();
