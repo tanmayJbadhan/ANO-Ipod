@@ -73,6 +73,7 @@ static Preferences s_prefs;
 static Mode s_mode = Mode::Title;
 static float s_t = 0, s_modeT = 0, s_clock = 0;
 static bool s_storySeen = false, s_auto = false;
+static bool s_benchFix = false; // the bench pilot: a fixed world, seed and time step, so every build draws the same frames
 static int s_wishes = 0, s_rings = 0;
 static uint32_t s_best[4];
 static bool s_newBest = false;
@@ -668,7 +669,7 @@ static void makeWorld(int which, int tod) {
   s_tod = (uint8_t)tod;
   s_world = which;
   s_nChim = 0;
-  s_seed = esp_random() | 1;
+  s_seed = s_benchFix ? 0x2468ACE1u : esp_random() | 1;
   s_cls = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *avg = s_avg = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *shadow = s_shadow = (uint8_t *)heap_caps_malloc(N * N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1108,17 +1109,18 @@ static const int KF_WATER = 1;
 // March rays [i0, i1) into knots (the things in the air are hidden by them
 // too, see visibleAt). Fixed point throughout: positions in 1/256 texel,
 // heights in 1/256 unit.
-static void marchCols(int i0, int i1) {
+static void marchCols(int i0) {
+  const int i1 = FW, di = 2; // every other ray from i0: the two cores share the screen evenly
   const TerrainFrame &T = s_tf;
   const Cam &c = s_cam;
   const uint8_t *csh = s_mem->cshadow, *hmax = s_mem->hmax;
   const float camH256 = c.h * 256;
   int16_t ybuf[FW];
   float hcol[FW];
-  for (int i = i0; i < i1; i++) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
+  for (int i = i0; i < i1; i += di) { ybuf[i] = FH; s_rayN[i] = 0; hcol[i] = c.horizon + (i + 0.5f - FW / 2) * T.shear; }
   const float OFF = 65536.0f;
   float z = 1.4f, dz = 0.42f;
-  int open = i1 - i0, step = 0;
+  int open = 1, step = 0;
   while (z < ZFAR && open > 0) {
     const float invz = SCALE / z, half = z * TANF;
     const float lx0 = c.x + T.fx * z - T.rx * half + OFF, ly0 = c.y + T.fy * z - T.ry * half + OFF;
@@ -1127,7 +1129,7 @@ static void marchCols(int i0, int i1) {
     const uint32_t *map = lvl == 2 ? s_mip2 : lvl == 1 ? s_mip1 : s_map;
     const int lm = (N >> lvl) - 1, lsh = 9 - lvl; // row shift: width = 2^lsh
     int32_t px = (int32_t)((lx0 + stx * (i0 + 0.5f)) * (256 >> lvl)), py = (int32_t)((ly0 + sty * (i0 + 0.5f)) * (256 >> lvl));
-    const int32_t dpx = (int32_t)(stx * (256 >> lvl)), dpy = (int32_t)(sty * (256 >> lvl));
+    const int32_t dpx = (int32_t)(stx * (256 >> lvl)) * di, dpy = (int32_t)(sty * (256 >> lvl)) * di;
     const float zf = z / ZFAR;
     const int fa = (int)(255 * (1 - expf(-W->fogDensity * 0.85f * powf(zf, 1.7f))));
     const int mz = (int)(256 * powf(zf, 1.25f));
@@ -1136,7 +1138,7 @@ static void marchCols(int i0, int i1) {
     const float camOff = c.h * invz, hk = invz / 256;
     const float dhRowF = z * 256 / SCALE; // world height per screen row, 1/256 units
     open = 0;
-    for (int i = i0; i < i1; i++, px += dpx, py += dpy) {
+    for (int i = i0; i < i1; i += di, px += dpx, py += dpy) {
       int yb = ybuf[i];
       if (yb <= 0) continue;
       open++;
@@ -1258,6 +1260,11 @@ static int makeCol(int X, Knot *out, Knot *tmp) {
   return m;
 }
 
+static void marchJob(int a, int b) {
+  if (a == 0 && b == FW) { marchCols(0); marchCols(1); } // one core
+  else marchCols(a == 0 ? 0 : 1);
+}
+
 static void drawTerrain() {
   TerrainFrame &T = s_tf;
   T.shear = tanf(s_cam.roll);
@@ -1275,7 +1282,7 @@ static void drawTerrain() {
   T.ripAmp = (int)(W->ripple * 16);
   T.co = (int)(s_t * 5); T.co2 = (int)(s_t * 2.2f);
   T.foamPh = (int)(s_t * 14);
-  parallel(marchCols, FW);
+  parallel(marchJob, FW);
 }
 
 // ---------------------------------------------------------------------------
@@ -1513,8 +1520,12 @@ static inline void fillSpan(const Knot *C, int k, int n, int X, int r, int rEnd,
   const Knot &b = k + 1 < n ? C[k + 1] : a;
   int span = b.y - a.y;
   int d0 = r * 16 + 8 - a.y;
-  int t = span <= 0 ? 0 : (d0 < 32768 && d0 > -32768) ? d0 * 65536 / span : (int)((int64_t)d0 * 65536 / span); // 16.16
-  int dt = span > 0 ? ((16 << 16) / span) : 0;
+  int dt = 0, t = 0; // 16.16: where row r's centre is in the span, and a row's step
+  if (span > 0) {
+    int inv = (1 << 26) / span; // 2^26 / span: one division for the span
+    dt = inv >> 6;
+    t = (int)(((int64_t)d0 * inv) >> 10);
+  }
   if (a.fl & KF_WATER) { waterRun(C, k, n, X, r, rEnd, p, t, dt); return; }
   // Rows here lie inside the span, so t stays in [0, 1); clamped anyway.
   t = t < 0 ? 0 : t > 65535 ? 65535 : t;
@@ -1551,8 +1562,12 @@ static NOINL void composeCol(const Knot *C, int n, int X, uint16_t *p) {
     int k2 = k + 1;
     while (k2 + 1 < n && C[k2 + 1].y < (r + 1) * 16) k2++;
     int cover = (r + 1) * 16 - edge; // 1/16 rows below the edge
-    uint16_t up = k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r);
-    uint16_t dn = landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r);
+    // Above the edge: the pixel just made above it (it differs from the
+    // colour inside this row by a row's change at most). Below: the knot
+    // that starts here, as its own row would show it.
+    uint16_t up = r > 0 ? p[-1] : k < 0 ? skyAt(X, r) : landAt(C, k, n, (r * 16 + edge) >> 1, X, r);
+    const Knot &e = C[k2];
+    uint16_t dn = (e.fl & KF_WATER) ? landAt(C, k2, n, (edge + (r + 1) * 16) >> 1, X, r) : relief(e.c, e.u, e.v, e.z);
     *p++ = mix565(up, dn, cover >= 16 ? 255 : cover * 16);
     r++;
     k = k2;
@@ -1795,15 +1810,21 @@ static void replayBand(uint16_t *buf, int k, bool fl) {
   }
 }
 
-static void drawBand(int k, uint16_t *buf) {
+// A band is made in two stages: its land, then the recorded picture over
+// it (and its bytes swapped for the bus).
+static void composeStage(int k) {
   const int cn = coreNo();
-  const bool fl = s_gfx->flipped();
   uint32_t q0 = micros();
-  composeBand(buf, k, fl);
+  composeBand(s_port[k % SLOTS], k, s_gfx->flipped());
+  s_prof[cn][0] += micros() - q0;
+}
+static void finishStage(int k) {
+  const int cn = coreNo();
+  uint16_t *buf = s_port[k % SLOTS];
   uint32_t q1 = micros();
-  replayBand(buf, k, fl);
+  replayBand(buf, k, s_gfx->flipped());
   uint32_t q2 = micros();
-  s_prof[cn][0] += q1 - q0; s_prof[cn][1] += q2 - q1;
+  s_prof[cn][1] += q2 - q1;
 #ifndef PC_SIM
   if (s_bus) {
     // The panel takes its pixels high byte first.
@@ -1812,6 +1833,7 @@ static void drawBand(int k, uint16_t *buf) {
   }
 #endif
   s_prof[cn][2] += micros() - q2;
+  __atomic_store_n(&s_ready[k], 1, __ATOMIC_RELEASE);
 }
 
 static void sendBand(int k) {
@@ -1836,8 +1858,8 @@ static inline int takeBand() { return __atomic_fetch_add(&s_nextBand, 1, __ATOMI
 static inline bool bandReady(int k) { return __atomic_load_n(&s_ready[k], __ATOMIC_ACQUIRE); }
 
 static void drawTaken(int k) {
-  drawBand(k, s_port[k % SLOTS]);
-  __atomic_store_n(&s_ready[k], 1, __ATOMIC_RELEASE);
+  composeStage(k);
+  finishStage(k);
 }
 
 // On the second core: take bands until none are left.
@@ -1877,15 +1899,19 @@ static void sendWait() {
   s_sendNext++;
 }
 
-static void renderBands(bool both) {
-#ifdef PC_SIM
-  both = false;
-#endif
+static void resetBands() {
   memset((void *)s_ready, 0, sizeof(s_ready));
   s_sentBands = 0;
   s_sendNext = 0;
   s_pumpCore = coreNo();
   __atomic_store_n(&s_nextBand, 0, __ATOMIC_RELEASE);
+}
+
+static void renderBands(bool both) {
+#ifdef PC_SIM
+  both = false;
+#endif
+  resetBands();
   if (both) runAsync(bandJob);
   while (s_sendNext < BANDS) {
     if (trySend()) continue;
@@ -2728,6 +2754,7 @@ static void drawWorld() {
   static uint32_t lastUs = 0;
   uint32_t nowUs = micros();
   float dt = lastUs ? clampf((nowUs - lastUs) / 1e6f, 0, 0.1f) : 0.03f;
+  if (s_benchFix) dt = 1 / 30.0f;
   lastUs = nowUs;
   float rush = s_mode == Mode::Play ? clampf((-s_vz - 10) / 18, 0, 1) * 0.8f + s_boost * 0.7f : 0;
   drawStreaks(rush, dt);
@@ -3053,10 +3080,14 @@ bool wantsExit() { return s_exit; }
 bool wantsAudioPower() { return s_active && RunAudio::running(); }
 const uint16_t *frameBuffer() { return nullptr; } // no frame is kept
 
-// Bench: first press, the pilot flies the world on show; each press after
-// makes and flies the next world.
+// Bench: first press, the pilot flies the world on show, remade from a
+// fixed seed and run with a fixed time step (so every build draws the same
+// frames, timed every 60); each press after makes and flies the next world.
 void benchAutopilot() {
-  if (s_auto) { s_story = false; buildWorld((s_world + 1) & 3, T_DAY); }
+  s_story = false;
+  if (s_auto) buildWorld((s_world + 1) & 3, T_DAY);
+  else { s_benchFix = true; buildWorld(s_world, T_DAY); }
+  s_rng = 12345;
   s_auto = true;
   newFlight();
   setMode(Mode::Play);
@@ -3126,6 +3157,21 @@ void frame(Input &input, TouchInput &touch, int32_t wheel) {
   float dt = last ? (now - last) / 1000.0f : 0.03f;
   last = now;
   if (dt > 0.1f) dt = 0.1f;
+  if (s_benchFix) {
+    dt = 1 / 30.0f;
+    static uint32_t bUs = 0, bFrames = 0, bAt = 0, bSum = 0;
+    uint32_t us = micros();
+    if (bUs && s_mode == Mode::Play) {
+      bSum += us - bUs;
+      if (++bFrames % 60 == 0) {
+        Serial.printf("Crane+ bench frames %lu-%lu: %.1f ms/frame (%.1f fps)", (unsigned long)(bFrames - 59), (unsigned long)bFrames, bSum / 60000.0f, 60e6f / bSum);
+        Serial.println();
+        bSum = 0;
+      }
+    }
+    bUs = us;
+    (void)bAt;
+  }
   s_t += dt;
   s_modeT += dt;
   if (s_noteT > 0) s_noteT -= dt;
